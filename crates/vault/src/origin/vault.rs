@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::{
     VaultResult,
     object::{Object, ObjectId},
-    origin::{ByteStream, Origin},
+    origin::{ByteStream, Origin, StorageLocation},
     vault::Vault,
 };
 
@@ -29,7 +29,7 @@ use crate::{
 /// fs::write(source_data.join("notes.txt"), b"hello")?;
 /// let source_config = source_dir.path().join("vault.toml");
 /// fs::write(&source_config, format!(
-///     "name = \"source\"\n\n[origin_config]\ntype = \"fs\"\nroot = \"{}\"\n",
+///     "name = \"source\"\n\n[origin_config]\ntype = \"fs\"\nroot = '{}'\n",
 ///     source_data.display(),
 /// ))?;
 ///
@@ -38,7 +38,7 @@ use crate::{
 /// fs::create_dir_all(&dest_data)?;
 /// let dest_config = dest_dir.path().join("vault.toml");
 /// fs::write(&dest_config, format!(
-///     "name = \"dest\"\n\n[origin_config]\ntype = \"fs\"\nroot = \"{}\"\n",
+///     "name = \"dest\"\n\n[origin_config]\ntype = \"fs\"\nroot = '{}'\n",
 ///     dest_data.display(),
 /// ))?;
 ///
@@ -73,7 +73,12 @@ impl Origin for OriginVault {
     }
 
     async fn get(&self, id: &ObjectId) -> VaultResult<Object> {
-        self.vault.get(id).await
+        // An `Origin`'s `get` is authoritative: callers like `Vault::get_fresh`, move source
+        // removal and sync decisions rely on it to observe edits made after the wrapped vault's
+        // cache was filled (for example by a listing). The wrapped `Vault` already caches for its
+        // own `get`, so going straight to `get_fresh` here refreshes that cache instead of hiding
+        // a stale entry behind it.
+        self.vault.get_fresh(id).await
     }
 
     async fn put(&self, object: &mut Object, destination: &ObjectId) -> VaultResult<Object> {
@@ -88,6 +93,22 @@ impl Origin for OriginVault {
         self.vault.delete(id).await
     }
 
+    fn local_root(&self, id: &ObjectId) -> VaultResult<Option<std::path::PathBuf>> {
+        self.vault.get_origin().local_root(id)
+    }
+
+    async fn local_path(
+        &self,
+        id: &ObjectId,
+        follow_final: bool,
+    ) -> VaultResult<Option<std::path::PathBuf>> {
+        self.vault.get_origin().local_path(id, follow_final).await
+    }
+
+    async fn storage_location(&self, id: &ObjectId) -> VaultResult<Option<StorageLocation>> {
+        self.vault.get_origin().storage_location(id).await
+    }
+
     async fn rename(
         &self,
         id: &ObjectId,
@@ -95,6 +116,15 @@ impl Origin for OriginVault {
         new_name: &str,
     ) -> VaultResult<Object> {
         self.vault.rename(id, new_parent, new_name).await
+    }
+
+    async fn rename_no_replace(
+        &self,
+        id: &ObjectId,
+        new_parent: &ObjectId,
+        new_name: &str,
+    ) -> VaultResult<Object> {
+        self.vault.rename_no_replace(id, new_parent, new_name).await
     }
 }
 

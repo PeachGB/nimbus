@@ -7,7 +7,7 @@ use crate::{
     crypt::{CryptError, CryptKey, ciphertext_len, decrypt, encrypt, plaintext_len},
     error::VaultError,
     object::{Metadata, Object, ObjectId},
-    origin::{ByteStream, Origin},
+    origin::{ByteStream, Origin, StorageLocation},
 };
 
 /// Name of the marker object a crypt origin keeps at its inner origin's root.
@@ -22,6 +22,13 @@ const MARKER_PLAINTEXT: &[u8] = b"nimbus-crypt vault marker v1";
 ///
 /// Names, the tree, sizes and modification times pass through in the clear, so sync works as
 /// it does over a plain origin. Moves and deletes pass through untouched.
+///
+/// Content hashes never pass through: the inner origin's hash is of the stored ciphertext,
+/// not the plaintext, and this origin has no cheap persistent place for a verified plaintext
+/// SHA-256. `get`/`list`/`put`/`rename` therefore clear `Metadata::content_hash` (and `send`
+/// strips any supplied one before handing the object to the inner origin), so `Object::compare`
+/// uses the existing metadata/mtime rules for crypt vaults instead of comparing ciphertext
+/// hashes.
 ///
 /// A marker object, [`MARKER_NAME`] at the inner origin's root, records which key the vault
 /// uses. It is checked before the first operation and written by the first write; a different
@@ -182,6 +189,7 @@ impl OriginCrypt {
     /// damaged object doesn't break the listing of its whole directory, and a sync sees it as
     /// different from anything (a push then repairs it; a pull's `fetch` reports the error).
     fn plaintext_view(mut object: Object, strict: bool) -> VaultResult<Object> {
+        strip_content_hash(&mut object);
         if let Object::Leaf { meta, .. } = &mut object
             && let Some(stored) = meta.size
         {
@@ -195,9 +203,11 @@ impl OriginCrypt {
     }
 
     /// `object` as the inner origin must see it for a `send`: its size turned into the size of
-    /// its ciphertext (a command template can use `{size}`).
+    /// its ciphertext (a command template can use `{size}`), and any content hash stripped so a
+    /// plaintext hash is never stored as the ciphertext object's hash.
     fn ciphertext_view(object: &Object) -> VaultResult<Object> {
         let mut object = object.clone();
+        strip_content_hash(&mut object);
         if let Object::Leaf { meta, .. } = &mut object
             && let Some(plain) = meta.size
         {
@@ -242,9 +252,13 @@ impl Origin for OriginCrypt {
     async fn put(&self, object: &mut Object, destination: &ObjectId) -> VaultResult<Object> {
         self.check_key(true).await?;
         refuse_marker_name(destination, &object.get_name())?;
+        // Never hand a plaintext content hash to the inner origin: it describes the ciphertext
+        // object's bytes only after encryption, and metadata mislabeled as a plaintext hash
+        // could leak a content fingerprint.
+        strip_content_hash(object);
         let stored = self.inner.put(object, destination).await?;
         if !matches!(stored, Object::Leaf { .. }) {
-            return Ok(stored);
+            return Self::plaintext_view(stored, true);
         }
         let current = self.inner.get(&stored.get_id()).await?;
         if current.get_meta().and_then(|meta| meta.size) != Some(0) {
@@ -274,6 +288,22 @@ impl Origin for OriginCrypt {
         self.inner.delete(id).await
     }
 
+    fn local_root(&self, id: &ObjectId) -> VaultResult<Option<std::path::PathBuf>> {
+        self.inner.local_root(id)
+    }
+
+    async fn local_path(
+        &self,
+        id: &ObjectId,
+        follow_final: bool,
+    ) -> VaultResult<Option<std::path::PathBuf>> {
+        self.inner.local_path(id, follow_final).await
+    }
+
+    async fn storage_location(&self, id: &ObjectId) -> VaultResult<Option<StorageLocation>> {
+        self.inner.storage_location(id).await
+    }
+
     async fn rename(
         &self,
         id: &ObjectId,
@@ -284,6 +314,22 @@ impl Origin for OriginCrypt {
         refuse_marker_target(marker.as_ref(), id)?;
         refuse_marker_name(new_parent, new_name)?;
         let moved = self.inner.rename(id, new_parent, new_name).await?;
+        Self::plaintext_view(moved, true)
+    }
+
+    async fn rename_no_replace(
+        &self,
+        id: &ObjectId,
+        new_parent: &ObjectId,
+        new_name: &str,
+    ) -> VaultResult<Object> {
+        let marker = self.check_key(true).await?;
+        refuse_marker_target(marker.as_ref(), id)?;
+        refuse_marker_name(new_parent, new_name)?;
+        let moved = self
+            .inner
+            .rename_no_replace(id, new_parent, new_name)
+            .await?;
         Self::plaintext_view(moved, true)
     }
 }
@@ -351,6 +397,13 @@ fn refuse_marker_target(marker: Option<&ObjectId>, id: &ObjectId) -> VaultResult
     match marker == Some(id) || is_marker_path(&components(id.as_str())?) {
         true => Err(reserved()),
         false => Ok(()),
+    }
+}
+
+/// Clears `Metadata::content_hash` on an object, if it has metadata.
+fn strip_content_hash(object: &mut Object) {
+    if let Object::Leaf { meta, .. } | Object::Branch { meta, .. } = object {
+        meta.content_hash = None;
     }
 }
 

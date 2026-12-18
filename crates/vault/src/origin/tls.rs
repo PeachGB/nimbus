@@ -1,5 +1,5 @@
-//! Server trust for [`crate::origin::http::OriginHTTP`]: parsing `[origin_config.tls]`, and the
-//! certificate-pinning verifier behind `pin_sha256`.
+//! Server trust for [`crate::origin::http::OriginHTTP`] and [`crate::origin::s3::OriginS3`]:
+//! parsing `[origin_config.tls]`, and the certificate-pinning verifier behind `pin_sha256`.
 //!
 //! Everything uses rustls with the **ring** provider, the same one `reqwest` is built with. A
 //! second provider compiled into the same process would make rustls panic at runtime.
@@ -21,7 +21,8 @@ use sha2::{Digest, Sha256};
 use crate::{VaultResult, error::VaultError};
 
 /// The `[origin_config.tls]` table: how to trust an `https` server that no public CA vouches
-/// for. Set exactly one field.
+/// for. The HTTP origin checks its request URLs; the S3 origin checks its endpoint (or the
+/// default AWS endpoint for the region). Set exactly one field.
 ///
 /// - `ca_file`: a PEM bundle of the CA (or CAs) that signed the server's certificate. When it
 ///   is set, **only** these CAs are trusted; the built-in public roots are not. The hostname

@@ -1,6 +1,10 @@
 use super::*;
 use crate::object::Metadata;
 
+// `OriginCommand` runs its templates through `sh -c` (see `origin/command.rs`), so tests that
+// execute a template need a POSIX shell and run only on Unix. The templating tests run on every
+// platform.
+
 fn make_command(overrides: impl FnOnce(&mut OriginCommand)) -> OriginCommand {
     let mut cmd = OriginCommand {
         fetch_cmd: "echo fetch {id}".to_string(),
@@ -138,6 +142,7 @@ async fn bootstrap_cmd_object_errors_on_root_object() {
     assert!(matches!(result, Err(VaultError::Unreachable)));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn get_parses_json_output_from_command() {
     let cmd = make_command(|c| {
@@ -154,6 +159,7 @@ async fn get_parses_json_output_from_command() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn list_parses_json_array_output() {
     let cmd = make_command(|c| {
@@ -165,6 +171,7 @@ async fn list_parses_json_array_output() {
     assert_eq!(objects[0].get_name(), "a");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn cmd_returns_generic_error_on_nonzero_exit() {
     let cmd = make_command(|c| {
@@ -174,6 +181,7 @@ async fn cmd_returns_generic_error_on_nonzero_exit() {
     assert!(matches!(result, Err(VaultError::Generic(_))));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn put_succeeds_on_zero_exit() {
     let cmd = make_command(|c| {
@@ -192,6 +200,7 @@ async fn put_succeeds_on_zero_exit() {
     assert_eq!(result.get_id().as_str(), "dir/file.txt");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn put_does_not_deadlock_on_extra_vars_mutex() {
     // `put` locks `extra_vars` to set the `destination` var, then (on success) calls
@@ -220,6 +229,7 @@ async fn put_does_not_deadlock_on_extra_vars_mutex() {
     assert!(outcome.unwrap().is_ok());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn put_errors_on_command_failure() {
     let cmd = make_command(|c| {
@@ -234,6 +244,7 @@ async fn put_errors_on_command_failure() {
     assert!(matches!(result, Err(VaultError::Generic(_))));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn delete_runs_configured_command() {
     let cmd = make_command(|c| {
@@ -242,6 +253,7 @@ async fn delete_runs_configured_command() {
     cmd.delete(&ObjectId::from("f1")).await.unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn fetch_streams_command_stdout() {
     let cmd = make_command(|c| {
@@ -355,6 +367,7 @@ async fn object_extras_take_precedence_over_configured_extras() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn put_refreshes_the_destination_placeholder_on_every_call() {
     // `{destination}` used to be inserted only when absent, so every put after the first was
@@ -421,6 +434,7 @@ fn sh_quote_wraps_everything_else_in_single_quotes() {
 
 /// Expands `printf %s {name}` the way `put` would, runs it, and returns what was printed —
 /// i.e. the single word the shell actually received for `{name}`.
+#[cfg(unix)]
 async fn word_seen_by_shell(name: &str) -> String {
     let cmd = make_command(|c| c.put_cmd = "printf %s {name}".to_string());
     let object = Object::Leaf {
@@ -442,6 +456,7 @@ async fn word_seen_by_shell(name: &str) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn hostile_names_reach_the_command_as_one_literal_word() {
     for name in [
@@ -457,6 +472,7 @@ async fn hostile_names_reach_the_command_as_one_literal_word() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn injected_command_in_a_name_does_not_run() {
     // The reproduction from the scan: this name used to run `touch INJECTED`.
@@ -491,6 +507,7 @@ async fn bootstrap_cmd_id_quotes_ids_and_extras() {
     assert_eq!(line, "cat '/my data'/data/'a#b c.txt'");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn put_rejects_names_that_are_not_one_path_component() {
     let cmd = make_command(|c| c.put_cmd = "true".to_string());
@@ -510,6 +527,7 @@ async fn put_rejects_names_that_are_not_one_path_component() {
 
 // --- regressions: fetch reports a failing fetch_cmd ---
 
+#[cfg(unix)]
 async fn drain(stream: ByteStream) -> (Vec<u8>, Option<VaultError>) {
     let mut bytes = Vec::new();
     let mut stream = stream;
@@ -522,6 +540,7 @@ async fn drain(stream: ByteStream) -> (Vec<u8>, Option<VaultError>) {
     (bytes, None)
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn fetch_ends_with_an_error_when_the_command_fails() {
     // Used to end "cleanly" after `half`, which was then saved as the complete object.
@@ -536,6 +555,7 @@ async fn fetch_ends_with_an_error_when_the_command_fails() {
     assert!(message.contains("doc.txt"), "{message}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn fetch_with_a_successful_command_has_no_trailing_error() {
     let cmd = make_command(|c| c.fetch_cmd = "printf hello; echo noise >&2".to_string());
@@ -544,6 +564,7 @@ async fn fetch_with_a_successful_command_has_no_trailing_error() {
     assert!(error.is_none(), "{error:?}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn fetch_survives_a_command_that_floods_stderr() {
     // stderr is drained concurrently; otherwise a full pipe would deadlock the child.
@@ -561,6 +582,7 @@ async fn fetch_survives_a_command_that_floods_stderr() {
 
 // --- regressions: a failed payload doesn't let send_cmd commit ---
 
+#[cfg(unix)]
 #[tokio::test]
 async fn send_kills_the_command_when_the_payload_fails() {
     use futures::stream;
@@ -591,6 +613,7 @@ async fn send_kills_the_command_when_the_payload_fails() {
     assert_eq!(std::fs::read(&out).unwrap(), b"original");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn send_still_commits_a_complete_payload() {
     use futures::stream;
@@ -623,6 +646,7 @@ async fn rename_without_a_rename_cmd_is_unsupported() {
     assert!(matches!(result, Err(VaultError::Unsupported(_))));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn rename_runs_rename_cmd_with_quoted_placeholders() {
     let dir = tempfile::tempdir().unwrap();
@@ -677,6 +701,7 @@ fn render_leaves_unknown_keys_and_stray_braces_alone() {
     assert_eq!(render("trailing {", &vars), "trailing {");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn object_extras_cannot_inject_through_a_crafted_name() {
     let dir = tempfile::tempdir().unwrap();
@@ -703,6 +728,7 @@ async fn object_extras_cannot_inject_through_a_crafted_name() {
     assert!(!marker.exists(), "{line}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn concurrent_puts_each_use_their_own_destination() {
     let dir = tempfile::tempdir().unwrap();
@@ -731,6 +757,7 @@ async fn concurrent_puts_each_use_their_own_destination() {
     assert!(dir.path().join("two/b.txt").exists());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn put_into_root_slash_does_not_ask_for_a_double_slash_id() {
     // The follow-up `get` used to be run for `//a.txt`.
@@ -750,4 +777,33 @@ async fn put_into_root_slash_does_not_ask_for_a_double_slash_id() {
     };
     cmd.put(&mut object, &ObjectId::from("/")).await.unwrap();
     assert_eq!(std::fs::read_to_string(&seen).unwrap(), "/a.txt");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn get_and_list_json_can_carry_a_content_hash() {
+    let sha = "ab".repeat(32);
+    let c = OriginCommand::new(
+        "true".to_string(),
+        format!(
+            r#"echo '[{{"Leaf":{{"name":"a","id":"a","meta":{{"size":1,"content_type":null,"modified":null,"content_hash":"{sha}","extra":{{}}}}}}}}]'"#
+        ),
+        format!(
+            r#"echo '{{"Leaf":{{"name":"f","id":"f","meta":{{"size":1,"content_type":null,"modified":null,"content_hash":"{sha}","extra":{{}}}}}}}}'"#
+        ),
+        "true".to_string(),
+        "true".to_string(),
+        "true".to_string(),
+        None,
+    );
+    let got = c.get(&ObjectId::from("f")).await.unwrap();
+    assert_eq!(
+        got.get_meta().unwrap().content_hash.as_deref(),
+        Some(sha.as_str())
+    );
+    let listed = c.list(&ObjectId::from("")).await.unwrap();
+    assert_eq!(
+        listed[0].get_meta().unwrap().content_hash.as_deref(),
+        Some(sha.as_str())
+    );
 }

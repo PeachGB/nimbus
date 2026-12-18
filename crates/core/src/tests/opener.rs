@@ -64,21 +64,75 @@ fn run_executable_reports_a_program_it_could_not_start() {
     assert!(run_executable(&missing).is_err());
 }
 
+// --- regression: Windows batch paths are escaped from cmd parsing ---
+
+fn batch_arg(path: &str) -> String {
+    let utf16: Vec<u16> = path.encode_utf16().collect();
+    String::from_utf16(&batch_c_argument(&utf16)).unwrap()
+}
+
+#[test]
+fn batch_extension_matching_ignores_case_and_needs_the_last_extension() {
+    for name in ["run.bat", "RUN.BAT", "run.cmd", "Run.Cmd"] {
+        assert!(is_batch_script(Path::new(name)), "{name}");
+    }
+    for name in ["run.exe", "run", "run.bat.txt", "bat", "run.batx"] {
+        assert!(!is_batch_script(Path::new(name)), "{name}");
+    }
+}
+
+#[test]
+fn batch_argument_double_quotes_the_path_for_cmd_c() {
+    // `cmd /C` drops one outer pair of quotes when `&` or `|` is between them; the extra
+    // pair leaves the path quoted as a single word.
+    assert_eq!(
+        batch_arg(r"C:\Users\me\AppData\Local\Temp\nimbus\a.bat"),
+        r#"""C:\Users\me\AppData\Local\Temp\nimbus\a.bat"""#
+    );
+    assert_eq!(
+        batch_arg(r"C:\Temp\a & b | c 100%.bat"),
+        r#"""C:\Temp\a & b | c 100%%cd:~,%.bat"""#
+    );
+    assert_eq!(
+        batch_arg(r"C:\Temp\café notes.cmd"),
+        r#"""C:\Temp\café notes.cmd"""#
+    );
+}
+
+#[test]
+fn batch_argument_stops_percent_variables_from_expanding() {
+    // Without the prefix, cmd would expand `%TEMP%` even inside the quotes.
+    assert_eq!(
+        batch_arg(r"C:\Temp\p%TEMP%q.bat"),
+        r#"""C:\Temp\p%%cd:~,%TEMP%%cd:~,%q.bat"""#
+    );
+    // A single `%` is left literal too, and the text after the escaped pair is not a
+    // variable name either.
+    assert_eq!(
+        batch_arg(r"C:\Temp\100%.bat"),
+        r#"""C:\Temp\100%%cd:~,%.bat"""#
+    );
+    assert_eq!(
+        batch_arg(r"C:\Temp\%PATH%.bat"),
+        r#"""C:\Temp\%%cd:~,%PATH%%cd:~,%.bat"""#
+    );
+}
+
 // --- regression: temp copies live in a private directory ---
 
 #[cfg(unix)]
 #[test]
 fn scratch_dir_is_private_to_the_user() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = private_scratch_dir().unwrap();
+    let dir = private_scratch_dir("nimbus-test-").unwrap();
     let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o700);
 }
 
 #[test]
 fn scratch_dirs_are_unique_and_removed_on_drop() {
-    let a = private_scratch_dir().unwrap();
-    let b = private_scratch_dir().unwrap();
+    let a = private_scratch_dir("nimbus-test-").unwrap();
+    let b = private_scratch_dir("nimbus-test-").unwrap();
     assert_ne!(a.path(), b.path());
     assert!(a.path().starts_with(std::env::temp_dir()));
     let kept = a.path().to_path_buf();
@@ -124,7 +178,6 @@ fn every_public_function_has_its_own_doc_comment() {
             "run_executable",
             "Runs the temp copy at `path` as a program",
         ),
-        ("wait_for_key", "Holds the terminal after a program has run"),
         (
             "try_os_open",
             "Tries the OS's default file-association opener",

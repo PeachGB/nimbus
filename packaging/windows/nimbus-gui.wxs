@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  WiX source for the nimbus-gui Windows installer.
+
+  build.ps1 preprocesses this file with:
+    Version      workspace version from Cargo.toml
+    BinaryPath   the x64 release nimbus-gui.exe
+    RepoRoot     repository root (contains LICENSE-APACHE and LICENSE-MIT)
+    IconFile     packaging/windows/nimbus-gui.ico
+
+  The package is per-machine: it installs under Program Files for every user and needs
+  administrator rights from msiexec. The product code is generated per build; the fixed
+  UpgradeCode lets a later version replace an earlier install through MajorUpgrade.
+  The MSI is unsigned; signing is a release step, done outside packaging.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="Nimbus"
+           Language="1033"
+           Codepage="1252"
+           Version="$(var.Version)"
+           Manufacturer="PeachGB"
+           UpgradeCode="30DC08FE-8EDD-4665-BE2C-6D014BA6D693">
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Platform="x64"
+             Description="Desktop file manager for nimbus vaults"
+             Comments="Licensed under either the MIT License or the Apache License, Version 2.0, at your option." />
+
+    <!-- Installing a newer version removes the older one; same-version reinstalls replace it. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Nimbus is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- Used for both the Add/Remove Programs icon and the Start Menu shortcut. The ID
+         carries the .exe extension so ICE50's icon/shortcut extension check matches the
+         shortcut's nimbus-gui.exe key file. -->
+    <Icon Id="NimbusIcon.exe" SourceFile="$(var.IconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="NimbusIcon.exe" />
+    <Property Id="ARPCOMMENTS" Value="Desktop file manager for nimbus vaults. Licensed under MIT OR Apache-2.0." />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/PeachGB/nimbus" />
+    <!--
+      The shortcut is authored advertised below so that its key path can be the executable
+      (ICE43/ICE57 reject a per-machine shortcut component under ProgramMenuFolder). Setting
+      this property makes Windows Installer create an ordinary non-advertised shortcut at
+      install time, pointing straight at nimbus-gui.exe.
+    -->
+    <Property Id="DISABLEADVTSHORTCUTS" Value="1" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="Nimbus">
+          <!-- The executable is the key path; both licence texts travel with it. -->
+          <Component Id="ApplicationFiles"
+                     Guid="01C2910A-49F6-4819-B45C-AC34C9470AD3"
+                     Win64="yes">
+            <File Id="NimbusGuiExe"
+                  Name="nimbus-gui.exe"
+                  Source="$(var.BinaryPath)"
+                  KeyPath="yes">
+              <!-- No folder argument, so the app restores the previous session. -->
+              <Shortcut Id="ApplicationStartMenuShortcut"
+                        Name="Nimbus"
+                        Description="Browse, sync and manage nimbus vaults"
+                        Directory="ApplicationProgramsFolder"
+                        WorkingDirectory="INSTALLDIR"
+                        Icon="NimbusIcon.exe"
+                        Advertise="yes" />
+            </File>
+            <File Id="LicenseApache"
+                  Name="LICENSE-APACHE"
+                  Source="$(var.RepoRoot)\LICENSE-APACHE" />
+            <File Id="LicenseMit"
+                  Name="LICENSE-MIT"
+                  Source="$(var.RepoRoot)\LICENSE-MIT" />
+            <RemoveFolder Id="RemoveApplicationProgramsFolder"
+                          Directory="ApplicationProgramsFolder"
+                          On="uninstall" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="Nimbus" />
+      </Directory>
+    </Directory>
+
+    <Feature Id="MainApplication"
+             Title="Nimbus"
+             Description="Nimbus desktop file manager and its licence files."
+             Level="1">
+      <ComponentRef Id="ApplicationFiles" />
+    </Feature>
+  </Product>
+</Wix>

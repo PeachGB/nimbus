@@ -2,11 +2,14 @@ use crate::command;
 use crate::event::{AppEvent, Event, EventHandler};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use nimbus_core::app::{App as NimbusApp, SaveOutcome};
+use nimbus_core::app::{App as NimbusApp, SaveOutcome, VaultRef};
+use nimbus_core::queue::{
+    ConfirmedKind, JobEvent, JobEvents, JobId, JobOperation, JobOutcome, JobQueue, JobSnapshot,
+};
 use nimbus_creator::{App as CreatorApp, Outcome as CreatorOutcome};
 use nimbus_vault::object::{Object, ObjectId};
 use ratatui::{DefaultTerminal, widgets::ListState};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -69,6 +72,12 @@ pub struct App {
     pub sort_reverse: bool,
     /// Whether dot-prefixed names are listed.
     pub show_hidden: bool,
+    /// Background queue for long vault operations, and the channel its events arrive on.
+    pub jobs: JobQueue,
+    pub job_events: JobEvents,
+    /// Cut paste batches waiting to finish: the job clears the clipboard only if every move in
+    /// its batch succeeded and the clipboard still holds those entries.
+    paste_jobs: HashMap<JobId, PendingPaste>,
 }
 
 /// What a keypress on a file should do with the temp copy it fetches.
@@ -106,7 +115,7 @@ enum Launch {
 /// status through, a signal from being suspended and killed — and the only thing that decides
 /// what goes back to the vault is what's on disk. The one real failure is not starting at all.
 fn launch_editor(path: &std::path::Path) -> Launch {
-    match crate::opener::editor_command().arg(path).status() {
+    match nimbus_core::opener::editor_command().arg(path).status() {
         Ok(status) if status.success() => Launch::Waited(None),
         Ok(status) => Launch::Waited(Some(format!("editor exited with {status}"))),
         Err(e) => Launch::Failed(format!("couldn't start the editor: {e}")),
@@ -127,9 +136,17 @@ pub struct RenamePrompt {
 pub struct Confirm {
     /// The question to put in the status bar.
     pub prompt: String,
-    /// What to run, in order, on `y`; dropped on anything else. A list so one confirmation can
-    /// cover a whole marked selection.
-    pub events: Vec<AppEvent>,
+    /// What to run on `y`; dropped on anything else.
+    pub action: ConfirmAction,
+}
+
+/// What a confirmation will do once accepted.
+pub enum ConfirmAction {
+    /// Session-level events run in order on `y`.
+    Events(Vec<AppEvent>),
+    /// One background job's operations, submitted atomically so a full queue rejects the whole
+    /// confirmation before anything runs.
+    Batch(Vec<JobOperation>),
 }
 
 /// What the object list is ordered by. Directories always come first regardless — a file
@@ -178,17 +195,77 @@ impl Clipboard {
     }
 }
 
+/// One object on the clipboard: its source is pinned to the vault registration it was yanked
+/// from, together with an absolute path inside that vault. Resolving the bare vault name again at
+/// paste time could act on a replacement registered under the same name after a forget.
 pub struct ClipboardEntry {
-    /// The fully-qualified `vault:/path` of the yanked object, so a paste still resolves it
-    /// after navigating away — including into a different vault.
-    pub spec: String,
+    /// The vault registration captured when the object was yanked. Pastes plan through
+    /// `plan_cp_from`/`plan_mv_from`, which refuse it as stale if that vault has since been
+    /// forgotten or replaced under the same name.
+    pub vault: VaultRef,
+    /// Absolute path of the object inside `vault`, so a paste still finds it after navigating
+    /// away — including into a different vault.
+    pub path: PathBuf,
     /// The object's own name, for display in the status bar.
     pub name: String,
 }
 
+/// A submitted cut paste: clearing the clipboard waits for the whole batch to succeed.
+struct PendingPaste {
+    /// Each entry's `(vault, path)` pair, compared with the live clipboard at completion so a new
+    /// yank made while the paste runs is not cleared by the older job.
+    sources: Vec<(VaultRef, PathBuf)>,
+    cut: bool,
+}
+
 impl App {
+    fn with_runtime(nimbus: NimbusApp, status: Option<String>, events: EventHandler) -> Self {
+        let vaults = nimbus.vault_names();
+        let (jobs, job_events) = JobQueue::new(nimbus.handle());
+        let mut vault_state = ListState::default();
+        if !vaults.is_empty() {
+            vault_state.select(Some(0));
+        }
+        Self {
+            mode: AppMode::default(),
+            events,
+            nimbus,
+            vaults,
+            vault_state,
+            objects: Vec::new(),
+            visible: Vec::new(),
+            object_state: ListState::default(),
+            status,
+            command: None,
+            creator: None,
+            clipboard: None,
+            help: None,
+            confirm: None,
+            marked: HashSet::new(),
+            scratch: None,
+            filter: None,
+            filtering: false,
+            rename: None,
+            sort: SortKey::default(),
+            sort_reverse: false,
+            show_hidden: false,
+            jobs,
+            job_events,
+            paste_jobs: HashMap::new(),
+        }
+    }
+
     pub fn running(&self) -> bool {
         self.mode != AppMode::Quit
+    }
+}
+
+#[cfg(test)]
+impl App {
+    /// Builds an `App` around an already-made core session without starting an input thread,
+    /// so headless tests can drive enqueue, cancel and completion flows.
+    pub(crate) fn test_with_nimbus(nimbus: NimbusApp) -> Self {
+        Self::with_runtime(nimbus, None, EventHandler::test_new())
     }
 }
 
@@ -218,35 +295,7 @@ impl Default for App {
             Err(e) => (NimbusApp::default(), Some(format!("ERROR: {e}"))),
         };
         let status = with_warnings(startup_error, nimbus.take_warnings());
-        let vaults = nimbus.vault_names();
-        let mut vault_state = ListState::default();
-        if !vaults.is_empty() {
-            vault_state.select(Some(0));
-        }
-        Self {
-            mode: AppMode::default(),
-            events: EventHandler::new(),
-            nimbus,
-            vaults,
-            vault_state,
-            objects: Vec::new(),
-            visible: Vec::new(),
-            object_state: ListState::default(),
-            status,
-            command: None,
-            creator: None,
-            clipboard: None,
-            help: None,
-            confirm: None,
-            marked: HashSet::new(),
-            scratch: None,
-            filter: None,
-            filtering: false,
-            rename: None,
-            sort: SortKey::default(),
-            sort_reverse: false,
-            show_hidden: false,
-        }
+        Self::with_runtime(nimbus, status, EventHandler::new())
     }
 }
 
@@ -258,24 +307,89 @@ impl App {
 
     /// Run the application's main loop.
     pub async fn run(mut self, mut terminal: DefaultTerminal) -> color_eyre::Result<()> {
+        let result = self.run_loop(&mut terminal).await;
+        self.finish_run(result).await
+    }
+
+    async fn run_loop(&mut self, terminal: &mut DefaultTerminal) -> color_eyre::Result<()> {
         while self.running() {
             terminal.draw(|frame| {
                 if let Some(creator) = &self.creator {
                     nimbus_creator::ui::render(creator, frame);
                 } else {
-                    frame.render_widget(&mut self, frame.area());
+                    frame.render_widget(&mut *self, frame.area());
                 }
             })?;
-            self.handle_events(&mut terminal).await?;
+            self.handle_events(terminal).await?;
         }
         Ok(())
+    }
+
+    /// Cancels and waits for background jobs on every exit path, including a terminal draw or
+    /// event error, before propagating that error.
+    async fn finish_run(&mut self, result: color_eyre::Result<()>) -> color_eyre::Result<()> {
+        self.shutdown_jobs().await;
+        result
+    }
+
+    /// Cancels queued jobs and the running one and waits for its cleanup before the runtime
+    /// stops, so quitting with `q`/Ctrl-C can't abort a write part-way. Events are drained only
+    /// to unblock delivery: no listing refresh, status or clipboard handling runs while leaving,
+    /// so an unreachable origin can't delay exit after cleanup. Old blocking operations made
+    /// quitting wait for the operation too; cancelling first usually makes it quicker.
+    async fn shutdown_jobs(&mut self) {
+        let queue = self.jobs.clone();
+        let mut cancelling = Box::pin(queue.cancel_waiting());
+        loop {
+            tokio::select! {
+                _ = &mut cancelling => break,
+                Some(_event) = self.job_events.recv() => {}
+            }
+        }
+        while let Some(id) = self.jobs.running().map(|job| job.id) {
+            self.jobs.cancel(id).await;
+            while self.jobs.running().is_some() {
+                match self.job_events.recv().await {
+                    Some(_event) => {}
+                    None => return,
+                }
+            }
+        }
     }
 
     pub async fn handle_events(
         &mut self,
         terminal: &mut DefaultTerminal,
     ) -> color_eyre::Result<()> {
-        match self.events.next()? {
+        enum Ready {
+            Terminal(color_eyre::Result<Event>),
+            Job(Option<JobEvent>),
+        }
+        // Wait on the terminal events and background-job events together. Both are async
+        // channels, so waiting yields the runtime instead of blocking a worker thread that a
+        // running transfer task might need.
+        let ready = {
+            let events = &mut self.events;
+            let job_events = &mut self.job_events;
+            tokio::select! {
+                event = events.next() => Ready::Terminal(event),
+                job = job_events.recv() => Ready::Job(job),
+            }
+        };
+        match ready {
+            Ready::Terminal(event) => self.handle_terminal_event(event?, terminal).await?,
+            Ready::Job(Some(event)) => self.handle_job_event(event).await,
+            Ready::Job(None) => {}
+        }
+        Ok(())
+    }
+
+    async fn handle_terminal_event(
+        &mut self,
+        event: Event,
+        terminal: &mut DefaultTerminal,
+    ) -> color_eyre::Result<()> {
+        match event {
             Event::Tick => self.tick(),
             Event::Crossterm(event) => match event {
                 crossterm::event::Event::Key(key_event)
@@ -370,7 +484,13 @@ impl App {
 
     async fn handle_key_root(&mut self, key_event: KeyEvent) -> color_eyre::Result<()> {
         match key_event.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.events.send(AppEvent::Quit),
+            // Esc cancels a background job first; with nothing running it quits as before.
+            KeyCode::Esc => {
+                if !self.cancel_running_job().await {
+                    self.events.send(AppEvent::Quit);
+                }
+            }
+            KeyCode::Char('q') => self.events.send(AppEvent::Quit),
             KeyCode::Up | KeyCode::Char('k') => self.select_previous(Selector::Vault),
             KeyCode::Down | KeyCode::Char('j') => self.select_next(Selector::Vault),
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
@@ -417,9 +537,10 @@ impl App {
             KeyCode::Char('e') => self.open_selected(terminal, OpenWith::Editor).await,
             KeyCode::Char('r') => self.open_selected(terminal, OpenWith::Run).await,
             // Esc does double duty: an active filter is the more recent, more surprising state
-            // to be in, so clear that first and only navigate once the full listing is back.
-            KeyCode::Esc if self.filter.is_some() => self.clear_filter(),
-            KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
+            // to be in, so clear that first; then cancel a running background job if there is
+            // one; and only with neither in the way navigate up. `h`/Left always navigate.
+            KeyCode::Esc => self.escape_vault().await,
+            KeyCode::Left | KeyCode::Char('h') => {
                 self.ascend().await;
             }
             KeyCode::Char('y') => self.yank(false),
@@ -619,27 +740,35 @@ impl App {
             }
         };
 
-        let events = targets
-            .iter()
-            .map(|object| AppEvent::Delete {
-                // Fully qualified for the same reason a yank is: it's what stops a name
-                // containing a colon from being read as a vault prefix.
-                path: format!(
-                    "{}:{}",
-                    vault,
-                    PathBuf::from(self.nimbus.pwd())
-                        .join(object.get_name())
-                        .display()
-                ),
-                vault: None,
-                // Forced: the prompt already says a directory takes its contents with it, so
-                // having core refuse a second time would leave the user at a dead end with no
-                // way to agree.
-                force: true,
-            })
-            .collect();
+        let mut operations = Vec::with_capacity(targets.len());
+        for object in &targets {
+            // Fully qualified for the same reason a yank is: it's what stops a name containing
+            // a colon from being read as a vault prefix. The confirmed kind lets a folder take
+            // its contents with it (the prompt already says so) while refusing if a file the
+            // user agreed to delete was replaced by a folder, or the other way around.
+            let path = format!(
+                "{}:{}",
+                vault,
+                PathBuf::from(self.nimbus.pwd())
+                    .join(object.get_name())
+                    .display()
+            );
+            match self
+                .nimbus
+                .plan_confirmed_delete(path, None, ConfirmedKind::of(object))
+            {
+                Ok(operation) => operations.push(operation),
+                Err(error) => {
+                    self.status = Some(error.to_string());
+                    return;
+                }
+            }
+        }
 
-        self.confirm = Some(Confirm { prompt, events });
+        self.confirm = Some(Confirm {
+            prompt,
+            action: ConfirmAction::Batch(operations),
+        });
     }
 
     /// Arms an unregister of the selected vault. Worth confirming even though no data is
@@ -655,7 +784,7 @@ impl App {
         };
         self.confirm = Some(Confirm {
             prompt: format!("stop tracking vault {name}? its files are left alone (y/N)"),
-            events: vec![AppEvent::Forget { vault: name }],
+            action: ConfirmAction::Events(vec![AppEvent::Forget { vault: name }]),
         });
     }
 
@@ -667,11 +796,16 @@ impl App {
             return;
         };
         match key_event.code {
-            KeyCode::Char('y' | 'Y') => {
-                for event in confirm.events {
-                    self.apply_app_event(event).await;
+            KeyCode::Char('y' | 'Y') => match confirm.action {
+                ConfirmAction::Events(events) => {
+                    for event in events {
+                        self.apply_app_event(event).await;
+                    }
                 }
-            }
+                ConfirmAction::Batch(operations) => {
+                    self.enqueue_operations(operations, None);
+                }
+            },
             _ => self.status = Some("cancelled".to_string()),
         }
     }
@@ -689,9 +823,13 @@ impl App {
         }
     }
 
-    /// Picks up the selected object for a later `p`, recording it as a fully-qualified
-    /// `vault:/path` so the paste still resolves after navigating elsewhere — including into a
-    /// different vault, which is what makes cross-vault copy/move work from the keyboard.
+    /// Picks up the selected object for a later `p`. Each entry records the vault's current
+    /// registration binding and the object's absolute path, so the paste still resolves after
+    /// navigating elsewhere — including into a different vault, which is what makes cross-vault
+    /// copy/move work from the keyboard. Capturing the binding now also ties the entry to this
+    /// vault: forgetting and re-registering the name later makes the paste refuse it as stale
+    /// instead of moving or copying the replacement's object. If binding fails, the error is
+    /// shown and the existing clipboard is left alone.
     fn yank(&mut self, cut: bool) {
         let Some(vault) = self.nimbus.current_vault() else {
             return;
@@ -700,14 +838,23 @@ impl App {
         if targets.is_empty() {
             return;
         }
+        let vault = match self.nimbus.bind(&vault) {
+            Ok(vault) => vault,
+            Err(error) => {
+                self.status = Some(error.to_string());
+                return;
+            }
+        };
+        let directory = PathBuf::from(self.nimbus.pwd());
 
         let entries: Vec<ClipboardEntry> = targets
             .iter()
             .map(|object| {
                 let name = object.get_name();
-                let path = PathBuf::from(self.nimbus.pwd()).join(&name);
+                let path = directory.join(&name);
                 ClipboardEntry {
-                    spec: format!("{}:{}", vault, path.display()),
+                    vault: vault.clone(),
+                    path,
                     name,
                 }
             })
@@ -725,9 +872,14 @@ impl App {
         self.marked.clear();
     }
 
-    /// Copies (or moves, for a cut) the clipboard's object into the directory currently being
-    /// browsed, by handing both sides to `nimbus` as `vault:/path` specs — the same path syntax
-    /// the `:cp`/`:mv` commands take, so both routes go through identical logic.
+    /// Copies (or moves, for a cut) the clipboard's objects into the directory currently being
+    /// browsed. Each entry's already-bound source vault and absolute path go through
+    /// `plan_cp_from`/`plan_mv_from`, while only the destination is resolved against the session
+    /// now. That keeps the source tied to the vault registration it was yanked from: if that
+    /// vault was forgotten or replaced under the same name, the first stale entry refuses the
+    /// whole paste with the plain error in the status bar and nothing is queued or changed. Every
+    /// entry is queued as one job, stopping at the first failure; the cut clipboard clears only
+    /// once the whole batch has succeeded.
     async fn paste(&mut self) {
         let Some(clipboard) = &self.clipboard else {
             self.status = Some("nothing to paste".to_string());
@@ -739,33 +891,40 @@ impl App {
         };
 
         let cut = clipboard.cut;
-        let sources: Vec<String> = clipboard
+        let sources: Vec<(VaultRef, PathBuf)> = clipboard
             .entries
             .iter()
-            .map(|entry| entry.spec.clone())
+            .map(|entry| (entry.vault.clone(), entry.path.clone()))
             .collect();
         let destination = format!("{}:{}", vault, self.nimbus.pwd());
 
-        // Each object is pasted independently and the first failure stops the run, so a bad
-        // entry (say, one deleted from under us) doesn't silently skip the rest.
-        let mut result = Ok(());
-        for source in sources {
-            result = if cut {
-                self.nimbus.mv(source, destination.clone(), None).await
+        let mut operations = Vec::with_capacity(sources.len());
+        for (source_vault, source_path) in &sources {
+            let planned = if cut {
+                self.nimbus.plan_mv_from(
+                    source_vault.clone(),
+                    source_path.clone(),
+                    destination.clone(),
+                    false,
+                )
             } else {
-                self.nimbus.cp(source, destination.clone(), None).await
+                self.nimbus.plan_cp_from(
+                    source_vault.clone(),
+                    source_path.clone(),
+                    destination.clone(),
+                    false,
+                )
             };
-            if result.is_err() {
-                break;
+            match planned {
+                Ok(operation) => operations.push(operation),
+                Err(error) => {
+                    self.status = Some(error.to_string());
+                    return;
+                }
             }
         }
-        let succeeded = result.is_ok();
-
-        self.report(result, if cut { "moved" } else { "copied" })
-            .await;
-        if succeeded && cut {
-            self.clipboard = None;
-        }
+        let pending = cut.then_some(PendingPaste { sources, cut });
+        self.enqueue_operations(operations, pending);
     }
 
     async fn handle_key_command(&mut self, key_event: KeyEvent) {
@@ -825,7 +984,7 @@ impl App {
             AppEvent::New { path: Some(path) } => {
                 match self.nimbus.new_vault(PathBuf::from(path)) {
                     Ok(()) => {
-                        self.refresh_vaults();
+                        self.refresh_after_registration();
                         self.set_status_with_warnings("vault registered".to_string());
                     }
                     Err(e) => self.status = Some(e.to_string()),
@@ -839,44 +998,35 @@ impl App {
                         self.leave_directory();
                         self.refresh_objects().await;
                     }
-                    None => {
-                        self.mode = AppMode::Root;
-                        self.leave_directory();
-                        self.objects.clear();
-                        self.visible.clear();
-                        self.object_state = ListState::default();
-                        self.refresh_vaults();
-                    }
+                    None => self.show_vault_list(),
                 },
                 Err(e) => self.status = Some(e.to_string()),
             },
             AppEvent::Put { path, vault, dest } => {
-                let result = self.nimbus.put(path, vault, dest).await;
-                self.report(result, "put").await;
+                let planned = self.nimbus.plan_put(path, vault, dest, false);
+                self.enqueue_plan(planned);
             }
             AppEvent::Get { path, vault, dest } => {
-                let result = self.nimbus.get(path, vault, dest).await;
-                self.report(result, "get").await;
+                let planned = self.nimbus.plan_get(path, vault, dest, false);
+                self.enqueue_plan(planned);
             }
             AppEvent::Mkdir { path, vault } => {
-                let result = self.nimbus.mkdir(path, vault).await;
-                self.report(result, "created").await;
+                let planned = self.nimbus.plan_mkdir(path, vault);
+                self.enqueue_plan(planned);
             }
             AppEvent::Touch { path, vault } => {
-                let result = self.nimbus.touch(path, vault).await;
-                self.report(result, "created").await;
+                let planned = self.nimbus.plan_touch(path, vault);
+                self.enqueue_plan(planned);
             }
             AppEvent::Forget { vault } => match self.nimbus.forget_vault(vault) {
                 Ok(()) => {
                     // Forgetting the vault being browsed drops us back to the root listing,
                     // since there's no longer anything under the cursor to be inside of.
                     if self.nimbus.current_vault().is_none() {
-                        self.mode = AppMode::Root;
-                        self.objects.clear();
-                        self.visible.clear();
-                        self.object_state = ListState::default();
+                        self.show_vault_list();
+                    } else {
+                        self.refresh_vaults();
                     }
-                    self.refresh_vaults();
                     self.status = Some("vault forgotten".to_string());
                 }
                 Err(e) => self.status = Some(e.to_string()),
@@ -886,65 +1036,134 @@ impl App {
                 new_name,
                 vault,
             } => {
-                let result = self.nimbus.rename(path, new_name, vault).await;
-                self.report(result, "renamed").await;
+                let planned = self.nimbus.plan_rename(path, new_name, vault);
+                self.enqueue_plan(planned);
             }
             AppEvent::Delete { path, vault, force } => {
-                let result = self.nimbus.delete(path, vault, force).await;
-                self.report(result, "deleted").await;
+                let planned = self.nimbus.plan_delete(path, vault, force);
+                self.enqueue_plan(planned);
             }
             AppEvent::Cp {
                 path,
                 destination,
                 vault,
             } => {
-                let result = self.nimbus.cp(path, destination, vault).await;
-                self.report(result, "copied").await;
+                let planned = self.nimbus.plan_cp(path, destination, vault, false);
+                self.enqueue_plan(planned);
             }
             AppEvent::Mv {
                 path,
                 destination,
                 vault,
             } => {
-                let result = self.nimbus.mv(path, destination, vault).await;
-                self.report(result, "moved").await;
+                let planned = self.nimbus.plan_mv(path, destination, vault, false);
+                self.enqueue_plan(planned);
             }
             AppEvent::Push { vault } => {
-                let result = self.nimbus.push(vault).await;
-                self.report_sync(result, "pushed").await;
+                let planned = self.nimbus.plan_push(vault, false);
+                self.enqueue_plan(planned);
             }
             AppEvent::Pull { vault } => {
-                let result = self.nimbus.pull(vault).await;
-                self.report_sync(result, "pulled").await;
+                let planned = self.nimbus.plan_pull(vault, false);
+                self.enqueue_plan(planned);
             }
         }
     }
 
-    /// Turns an `anyhow::Result<()>` from a `nimbus` mutation into a status message, and
-    /// refreshes the object listing if it's currently visible (the mutation may have changed it).
-    async fn report(&mut self, result: anyhow::Result<()>, verb: &str) {
-        // Refresh first: `refresh_objects` sets `status` on its own (clearing it on success,
-        // reporting its own error on failure), which would otherwise clobber the message below.
+    /// Submits a planned operation to the background queue. Plan errors and a full queue are
+    /// reported in the status bar without touching clipboard or marks.
+    fn enqueue_plan(&mut self, planned: anyhow::Result<JobOperation>) {
+        match planned {
+            Ok(operation) => {
+                self.enqueue_operations(vec![operation], None);
+            }
+            Err(error) => self.status = Some(error.to_string()),
+        }
+    }
+
+    /// Submits one job's operations; returns whether it was queued. On a full waiting queue the
+    /// plain error goes to the status bar and every caller-held state stays as it was.
+    fn enqueue_operations(
+        &mut self,
+        operations: Vec<JobOperation>,
+        pending: Option<PendingPaste>,
+    ) -> bool {
+        match self.jobs.submit_batch(operations) {
+            Ok(id) => {
+                if let Some(pending) = pending {
+                    self.paste_jobs.insert(id, pending);
+                }
+                self.status = None;
+                true
+            }
+            Err(error) => {
+                self.status = Some(error.to_string());
+                false
+            }
+        }
+    }
+
+    /// Applies a progress or completion message from the background queue. Progress itself is
+    /// read from the queue snapshot when the footer draws; a finish refreshes the listing and
+    /// shows the plain-language outcome.
+    async fn handle_job_event(&mut self, event: JobEvent) {
+        if let JobEvent::Finished { id, snapshot } = event {
+            self.finish_job(id, snapshot).await;
+        }
+    }
+
+    async fn finish_job(&mut self, id: JobId, snapshot: JobSnapshot) {
+        let outcome = snapshot.outcome.unwrap_or(JobOutcome::Cancelled);
+        // Refresh first, like the old inline `report`: the mutation may have changed the
+        // listing, and `refresh_objects` sets its own status that the outcome replaces below.
         if matches!(self.mode, AppMode::Vault(_)) {
             self.refresh_objects().await;
         }
-        match result {
-            Ok(()) => self.status = Some(format!("{verb} ok")),
-            Err(e) => self.status = Some(e.to_string()),
+        if let Some(pending) = self.paste_jobs.remove(&id)
+            && pending.cut
+            && matches!(outcome, JobOutcome::Succeeded { .. })
+        {
+            let still_same = self.clipboard.as_ref().is_some_and(|clipboard| {
+                clipboard.cut
+                    && clipboard
+                        .entries
+                        .iter()
+                        .map(|entry| (&entry.vault, &entry.path))
+                        .eq(pending.sources.iter().map(|(vault, path)| (vault, path)))
+            });
+            if still_same {
+                self.clipboard = None;
+            }
+        }
+        self.status = Some(match outcome {
+            JobOutcome::Succeeded { verb, sync } => match sync {
+                Some(report) => sync_status(&verb, &report),
+                None => format!("{verb} ok"),
+            },
+            JobOutcome::Failed { error } => error,
+            JobOutcome::Cancelled => "cancelled".to_string(),
+        });
+    }
+
+    /// Esc in a vault listing: clear an active filter first, then cancel the running job if
+    /// there is one, and only with neither in the way go up a directory.
+    async fn escape_vault(&mut self) {
+        if self.filter.is_some() {
+            self.clear_filter();
+        } else if !self.cancel_running_job().await {
+            self.ascend().await;
         }
     }
 
-    /// Like [`Self::report`] for a push/pull: shows the sync summary, and names the conflicting
-    /// files (which were left untouched) when there are any.
-    async fn report_sync(
-        &mut self,
-        result: anyhow::Result<nimbus_vault::vault::SyncReport>,
-        verb: &str,
-    ) {
-        let summary = result.as_ref().ok().map(|report| sync_status(verb, report));
-        self.report(result.map(|_| ()), verb).await;
-        if let Some(summary) = summary {
-            self.status = Some(summary);
+    /// Requests cancellation of the running background job, showing that the request was made.
+    /// Returns whether one was running; with none, callers fall back to their usual Esc action.
+    async fn cancel_running_job(&mut self) -> bool {
+        match self.jobs.cancel_running().await {
+            Some(_) => {
+                self.status = Some("cancelling — waiting for the current step to stop".to_string());
+                true
+            }
+            None => false,
         }
     }
 
@@ -959,7 +1178,7 @@ impl App {
         };
         match self.nimbus.new_vault(path) {
             Ok(()) => {
-                self.refresh_vaults();
+                self.refresh_after_registration();
                 self.set_status_with_warnings("vault created".to_string());
             }
             Err(e) => self.status = Some(e.to_string()),
@@ -997,6 +1216,30 @@ impl App {
         self.marked.clear();
         self.filter = None;
         self.filtering = false;
+    }
+
+    /// Returns to the vault list with no listing from the old vault left behind. Forgetting
+    /// or reloading the vault being browsed clears core's position, and the old objects,
+    /// marks and filter must not survive into the root view where they would point at a
+    /// vault registration that no longer exists.
+    fn show_vault_list(&mut self) {
+        self.mode = AppMode::Root;
+        self.leave_directory();
+        self.objects.clear();
+        self.visible.clear();
+        self.object_state = ListState::default();
+        self.refresh_vaults();
+    }
+
+    /// Refreshes the vault list after registering a config. If the registration replaced the
+    /// vault being browsed, core dropped its position; leave that stale view for the vault
+    /// list. Registering a different vault keeps the current vault view as it is.
+    fn refresh_after_registration(&mut self) {
+        if matches!(self.mode, AppMode::Vault(_)) && self.nimbus.current_vault().is_none() {
+            self.show_vault_list();
+        } else {
+            self.refresh_vaults();
+        }
     }
 
     /// Runs [`Self::open_object`] on whatever the cursor is on, for the keys (`e`, `r`) that only
@@ -1062,7 +1305,7 @@ impl App {
 
         // Checked before the terminal is handed over, so a document hit with `r` by mistake gets
         // a message that says what's wrong instead of a bare `Exec format error` from the kernel.
-        if with == OpenWith::Run && !crate::opener::is_executable(&bytes, &path) {
+        if with == OpenWith::Run && !nimbus_core::opener::is_executable(&bytes, &path) {
             self.status = Some(format!(
                 "{name} isn't a program — no shebang line or native binary header"
             ));
@@ -1079,7 +1322,7 @@ impl App {
         ratatui::restore();
 
         let launch = match with {
-            OpenWith::Run => match crate::opener::run_executable(&path) {
+            OpenWith::Run => match nimbus_core::opener::run_executable(&path) {
                 Ok(status) => {
                     crate::opener::wait_for_key();
                     Launch::Ran(if status.success() {
@@ -1091,7 +1334,7 @@ impl App {
                 Err(e) => Launch::Failed(format!("couldn't run {name}: {e}")),
             },
             OpenWith::Handler => {
-                if crate::opener::try_os_open(&path) {
+                if nimbus_core::opener::try_os_open(&path) {
                     Launch::HandedOff
                 } else {
                     launch_editor(&path)
@@ -1154,7 +1397,7 @@ impl App {
         }
 
         match self.nimbus.save_edit(opened, updated).await {
-            Ok(SaveOutcome::Saved) => {
+            Ok(SaveOutcome::Saved { .. }) => {
                 if !os_opened {
                     let _ = std::fs::remove_file(path);
                 }
@@ -1188,7 +1431,7 @@ impl App {
     /// The private scratch directory for opened objects, created on first use.
     fn scratch_dir(&mut self) -> std::io::Result<std::path::PathBuf> {
         if self.scratch.is_none() {
-            self.scratch = Some(crate::opener::private_scratch_dir()?);
+            self.scratch = Some(nimbus_core::opener::private_scratch_dir("nimbus-tui-")?);
         }
         Ok(self
             .scratch

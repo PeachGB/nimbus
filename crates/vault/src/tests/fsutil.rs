@@ -135,8 +135,10 @@ fn config_dir_of_a_bare_file_name_is_the_cwd() {
 
 #[test]
 fn config_dir_of_an_absolute_path_is_its_parent() {
-    let dir = config_dir(Path::new("/etc/nimbus/x.toml")).unwrap();
-    assert_eq!(dir, PathBuf::from("/etc/nimbus"));
+    let scratch = tempdir().unwrap();
+    let parent = scratch.path().join("nimbus");
+    let dir = config_dir(&parent.join("x.toml")).unwrap();
+    assert_eq!(dir, parent);
 }
 
 #[test]
@@ -167,4 +169,34 @@ fn read_secret_zeroizing_refuses_empty_and_non_utf8_files() {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{written:?}");
         assert!(!error.to_string().contains("secret"), "{error}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn same_entry_no_follow_compares_entries_not_symlink_targets() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("a");
+    let link = dir.path().join("link");
+    std::fs::write(&file, b"a").unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(same_entry_no_follow(&file, &file).unwrap());
+    assert!(
+        !same_entry_no_follow(&file, &link).unwrap(),
+        "the symlink entry is not the file it points at"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn open_directory_nofollow_opens_a_directory_and_refuses_a_symlink() {
+    let dir = tempdir().unwrap();
+    let real = dir.path().join("real");
+    let link = dir.path().join("link");
+    let file = dir.path().join("file");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::write(&file, b"x").unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(open_directory_nofollow(&real).is_ok());
+    assert!(open_directory_nofollow(&link).is_err());
+    assert!(open_directory_nofollow(&file).is_err());
 }

@@ -41,21 +41,21 @@ fn local_path_falls_back_to_home_dir_when_unset() {
 
 #[test]
 fn a_relative_local_vault_path_resolves_against_the_config_dir() {
+    let config_path = std::path::absolute("/home/me/.config/.nimbus/cli_config.toml").unwrap();
     let cfg: CliConfig = toml::from_str("local_vault_path = \"files\"").unwrap();
-    let cfg = cfg
-        .relative_to(Path::new("/home/me/.config/.nimbus/cli_config.toml"))
-        .unwrap();
+    let cfg = cfg.relative_to(&config_path).unwrap();
     assert_eq!(
         cfg.local_vault_path,
-        Some(PathBuf::from("/home/me/.config/.nimbus/files"))
+        Some(std::path::absolute("/home/me/.config/.nimbus/files").unwrap())
     );
 }
 
 #[test]
 fn an_absolute_local_vault_path_is_untouched() {
-    let cfg: CliConfig = toml::from_str("local_vault_path = \"/srv/files\"").unwrap();
-    let cfg = cfg
-        .relative_to(Path::new("/home/me/.config/.nimbus/cli_config.toml"))
-        .unwrap();
-    assert_eq!(cfg.local_vault_path, Some(PathBuf::from("/srv/files")));
+    let absolute = std::path::absolute("/srv/files").unwrap();
+    let cfg: CliConfig =
+        toml::from_str(&format!("local_vault_path = '{}'", absolute.display())).unwrap();
+    let config_path = std::path::absolute("/home/me/.config/.nimbus/cli_config.toml").unwrap();
+    let cfg = cfg.relative_to(&config_path).unwrap();
+    assert_eq!(cfg.local_vault_path, Some(absolute));
 }

@@ -1,8 +1,13 @@
 # test vaults
 
 One config per `type` of `OriginConfig` (`crates/vault/src/config.rs`: `fs`, `command`,
-`http`, `vault` and `crypt`), for trying the REPL by hand against each one. The commands below are typed at the REPL prompt
-(`nimbus />>`).
+`http`, `vault` and `crypt`; the `s3` origin is tested in `nimbus-vault` against an in-memory
+store and a fake HTTP S3 server rather than a local fixture), for trying the REPL by hand
+against each one. The commands below are typed at the REPL prompt
+(`nimbus />>`). Vaults registered here also show up in `nimbus-tui` and `nimbus-gui` started
+with the same `XDG_STATE_HOME`.
+
+> New in 0.4.0 (unreleased). Until then, build from a checkout: `cargo install --path crates/gui`
 
 The paths inside the `.toml` files are relative to each config file's own directory
 (`root = "data"`, `path = "../fs/fs.toml"`, and `{config_dir}` for the command origin), so

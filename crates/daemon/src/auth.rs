@@ -5,11 +5,33 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use nimbus_core::session_manager::{identity_collision_key, validate_identity};
 use nimbus_vault::secret::Secret;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 use crate::{error::ErrorBody, state::AppState};
+
+/// One named bearer token inside a `[auth] type = "users"` table.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct UserTokenConfig {
+    /// The identity this token authenticates as. Must be a safe directory name: see
+    /// `nimbus_core::session_manager::validate_identity`.
+    pub name: String,
+    /// The token, written out in the config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<Secret>,
+    /// Name of an environment variable holding the token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
+    /// Path to a file holding only the token; a trailing newline is not part of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_file: Option<PathBuf>,
+}
 
 /// The `[auth]` table as written in the config file. [`AuthConfig::resolve`] turns it into the
 /// [`Auth`] the server checks requests against.
@@ -19,28 +41,140 @@ pub enum AuthConfig {
     /// Every request is served as the anonymous identity.
     #[default]
     None,
-    /// A bearer token: exactly one of `token` (inline) or `token_file`.
+    /// A single shared bearer token: exactly one of `token`, `token_env`, or `token_file`. The
+    /// optional `name` gives the identity requests authenticate as; it defaults to `"bearer"`
+    /// so configs written before named identities still work unchanged.
     Bearer {
+        /// Identity name for this token; `"bearer"` when omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         /// The token, written out in the config.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<Secret>,
+        /// Name of an environment variable holding the token.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_env: Option<String>,
         /// Path to a file holding only the token; a trailing newline is not part of it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token_file: Option<PathBuf>,
     },
+    /// Several named bearer tokens, one per identity:
+    ///
+    /// ```toml
+    /// [auth]
+    /// type = "users"
+    /// [[auth.users]]
+    /// name = "alice"
+    /// token_file = "/etc/nimbus/alice.token"
+    /// [[auth.users]]
+    /// name = "bob"
+    /// token = "s3cr3t"
+    /// ```
+    Users {
+        /// One entry per identity; names must be safe directory names and unique even
+        /// case-insensitively (see [`validate_user_names`]).
+        users: Vec<UserTokenConfig>,
+    },
+}
+
+/// Validates the `[[auth.users]]` names and returns them in config order.
+///
+/// Names must be safe directory names and unique, including case-insensitively: identity names
+/// are matched case-sensitively, but two names differing only in ASCII case would map to one
+/// directory on Windows or macOS. Rejecting that collision on every platform keeps a config
+/// that works on Linux from breaking (or sharing state) after being copied to one of those.
+fn validate_user_names(users: &[UserTokenConfig]) -> Result<Vec<String>> {
+    if users.is_empty() {
+        return Err(anyhow!("auth: `users` must list at least one named token"));
+    }
+    let mut seen: HashMap<String, &str> = HashMap::new();
+    let mut names = Vec::with_capacity(users.len());
+    for user in users {
+        validate_identity(&user.name)
+            .map_err(|error| anyhow!("auth: user '{}': {error}", user.name))?;
+        let key = identity_collision_key(&user.name);
+        if let Some(previous) = seen.get(&key) {
+            if *previous == user.name {
+                return Err(anyhow!(
+                    "auth: two users are named '{}': identity names must be unique",
+                    user.name
+                ));
+            }
+            return Err(anyhow!(
+                "auth: users '{previous}' and '{}' differ only in case: identity names must be \
+                 unique even on case-insensitive filesystems",
+                user.name
+            ));
+        }
+        seen.insert(key, user.name.as_str());
+        names.push(user.name.clone());
+    }
+    Ok(names)
 }
 
 impl AuthConfig {
-    /// Reads the secret. Called once at startup; the token is not re-read on SIGHUP.
-    /// Both fields or neither, an unreadable token_file, and an empty token are errors, and
-    /// any error about the file names it.
+    /// Reads the secret(s). Called once at startup; the token is not re-read on SIGHUP.
+    /// Multiple sources or none, an unreadable source, an empty token, duplicate user names
+    /// (including names differing only in case), duplicate tokens across different users, and
+    /// unsafe identity names are errors, and any error about a file names it.
     pub fn resolve(&self) -> Result<Auth> {
         match self {
             AuthConfig::None => Ok(Auth::None),
-            AuthConfig::Bearer { token, token_file } => {
-                let token = bearer_secret(token.as_ref(), token_file.as_deref())?;
-                Ok(Auth::Bearer { token })
+            AuthConfig::Bearer {
+                name,
+                token,
+                token_env,
+                token_file,
+            } => {
+                let identity = bearer_identity(name.as_deref())?;
+                let token = resolve_secret(
+                    token.as_ref(),
+                    token_env.as_deref(),
+                    token_file.as_deref(),
+                    "auth",
+                )?;
+                match name {
+                    None => Ok(Auth::Bearer { token }),
+                    Some(_) => Ok(Auth::Named {
+                        users: vec![NamedToken {
+                            name: identity,
+                            token,
+                        }],
+                    }),
+                }
             }
+            AuthConfig::Users { users } => {
+                validate_user_names(users)?;
+                let mut resolved = Vec::with_capacity(users.len());
+                for user in users {
+                    let label = format!("auth user '{}'", user.name);
+                    let token = resolve_secret(
+                        user.token.as_ref(),
+                        user.token_env.as_deref(),
+                        user.token_file.as_deref(),
+                        &label,
+                    )?;
+                    resolved.push(NamedToken {
+                        name: user.name.clone(),
+                        token,
+                    });
+                }
+                refuse_duplicate_tokens(&resolved)?;
+                Ok(Auth::Named { users: resolved })
+            }
+        }
+    }
+
+    /// The identity names this config will authenticate, without reading any secret. Used to
+    /// validate `[access]` at config load. Validates the names themselves too, so a bad name
+    /// fails with a clear message even before startup resolves tokens.
+    pub fn known_identities(&self) -> Result<HashSet<String>> {
+        match self {
+            AuthConfig::None => Ok(HashSet::from([String::from("anonymous")])),
+            AuthConfig::Bearer { name, .. } => {
+                Ok(HashSet::from([bearer_identity(name.as_deref())?]))
+            }
+            AuthConfig::Users { users } => Ok(validate_user_names(users)?.into_iter().collect()),
         }
     }
 
@@ -52,6 +186,13 @@ impl AuthConfig {
                 ..
             } => "bearer token file",
             AuthConfig::Bearer { .. } => "bearer token",
+            AuthConfig::Users { users } => {
+                if users.iter().any(|user| user.token_file.is_some()) {
+                    "named bearer token files"
+                } else {
+                    "named bearer tokens"
+                }
+            }
         }
     }
 
@@ -59,9 +200,27 @@ impl AuthConfig {
     /// token has no path, so it is untouched.
     pub fn relative_to(self, dir: &Path) -> Self {
         match self {
-            AuthConfig::Bearer { token, token_file } => AuthConfig::Bearer {
+            AuthConfig::Bearer {
+                name,
                 token,
+                token_env,
+                token_file,
+            } => AuthConfig::Bearer {
+                name,
+                token,
+                token_env,
                 token_file: token_file.map(|path| nimbus_vault::fsutil::resolve_against(dir, path)),
+            },
+            AuthConfig::Users { users } => AuthConfig::Users {
+                users: users
+                    .into_iter()
+                    .map(|user| UserTokenConfig {
+                        token_file: user
+                            .token_file
+                            .map(|path| nimbus_vault::fsutil::resolve_against(dir, path)),
+                        ..user
+                    })
+                    .collect(),
             },
             none => none,
         }
@@ -73,33 +232,79 @@ impl AuthConfig {
 
     /// Whether the table holds a secret inline, so a config file containing it is written 0600.
     pub fn holds_secret(&self) -> bool {
-        matches!(self, AuthConfig::Bearer { token: Some(_), .. })
+        match self {
+            AuthConfig::None => false,
+            AuthConfig::Bearer { token, .. } => token.is_some(),
+            AuthConfig::Users { users } => users.iter().any(|user| user.token.is_some()),
+        }
     }
 }
 
-/// Reads the bearer token from whichever of the two sources was configured, insisting that it
-/// be exactly one: silently preferring one would let a stale inline `token` override the
-/// `token_file` that replaced it.
-fn bearer_secret(token: Option<&Secret>, token_file: Option<&Path>) -> Result<Secret> {
-    let secret = match (token, token_file) {
-        (Some(token), None) => token.clone(),
-        (None, Some(path)) => read_token_file(path)?,
-        (None, None) => return Err(anyhow!("auth: set one of token or token_file")),
-        (Some(_), Some(_)) => return Err(anyhow!("auth: set only one of token or token_file")),
+/// The identity a single `type = "bearer"` entry authenticates as: its `name`, or `"bearer"`
+/// when omitted (the identity existing configs have always produced).
+fn bearer_identity(name: Option<&str>) -> Result<String> {
+    let identity = name.unwrap_or("bearer");
+    validate_identity(identity).map_err(|error| anyhow!("auth: name: {error}"))?;
+    Ok(identity.to_string())
+}
+
+/// Reads exactly one source so a stale inline token cannot override its replacement.
+/// `label` identifies the affected auth table without exposing its secret.
+fn resolve_secret(
+    token: Option<&Secret>,
+    token_env: Option<&str>,
+    token_file: Option<&Path>,
+    label: &str,
+) -> Result<Secret> {
+    let secret = match (token, token_env, token_file) {
+        (Some(token), None, None) => token.clone(),
+        (None, Some(name), None) => std::env::var(name)
+            .map_err(|_| anyhow!("{label}: environment variable '{name}' is unset or isn't UTF-8"))?
+            .into(),
+        (None, None, Some(path)) => nimbus_vault::fsutil::read_token_file(path)
+            .map(Secret::from)
+            .with_context(|| format!("{label}: reading bearer token file {}", path.display()))?,
+        (None, None, None) => {
+            return Err(anyhow!(
+                "{label}: set one of token, token_env or token_file"
+            ));
+        }
+        _ => {
+            return Err(anyhow!(
+                "{label}: set only one of token, token_env or token_file"
+            ));
+        }
     };
     if secret.is_empty() {
-        return Err(anyhow!("auth: the configured token is empty"));
+        return Err(anyhow!("{label}: the configured token is empty"));
     }
     Ok(secret)
 }
 
-/// Reads `path` as a token file (see [`nimbus_vault::fsutil::read_secret_zeroizing`]) straight
-/// into a [`Secret`], with no unwiped copy along the way, naming the file in any error, an empty
-/// one included.
-fn read_token_file(path: &Path) -> Result<Secret> {
-    nimbus_vault::fsutil::read_secret_zeroizing(path)
-        .map(Secret::from)
-        .with_context(|| format!("reading bearer token file {}", path.display()))
+/// One resolved named token: the identity it authenticates and its secret.
+#[derive(Debug, Clone)]
+pub struct NamedToken {
+    pub name: String,
+    pub token: Secret,
+}
+
+/// Refuses two different names sharing one credential: [`Auth::authenticate`] scans every
+/// entry, so duplicates would silently resolve a token to whichever name was listed last
+/// (wrong grants after a copy/paste or rotation mistake). The error names only the users, never
+/// the shared token.
+fn refuse_duplicate_tokens(users: &[NamedToken]) -> Result<()> {
+    for (index, first) in users.iter().enumerate() {
+        for second in &users[index + 1..] {
+            if first.token.matches(second.token.expose().as_bytes()) {
+                return Err(anyhow!(
+                    "auth: users '{}' and '{}' share the same token; each user needs a distinct token",
+                    first.name,
+                    second.name
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The authentication the running server enforces: an [`AuthConfig`] with its secret read.
@@ -108,8 +313,12 @@ pub enum Auth {
     /// Every request is served as the anonymous identity.
     #[default]
     None,
-    /// Requests must carry `Authorization: Bearer <token>`.
+    /// Requests must carry `Authorization: Bearer <token>`, authenticating as `"bearer"`.
     Bearer { token: Secret },
+    /// Requests must carry one of the configured named bearer tokens; each authenticates as its
+    /// own identity. All secrets are compared (without short-circuiting) so a wrong token does
+    /// not reveal which entry it almost matched.
+    Named { users: Vec<NamedToken> },
 }
 
 impl Auth {
@@ -124,6 +333,31 @@ impl Auth {
                     Err(AuthError::Invalid)
                 }
             }
+            Auth::Named { users } => {
+                let presented = bearer_token(headers).ok_or(AuthError::Missing)?;
+                let mut matched = None;
+                for user in users {
+                    if user.token.matches(presented.as_bytes()) {
+                        matched = Some(user.name.clone());
+                    }
+                }
+                match matched {
+                    Some(name) => Ok(Identity::new(name)),
+                    None => Err(AuthError::Invalid),
+                }
+            }
+        }
+    }
+
+    /// The identities this server can authenticate. `anonymous` for [`Auth::None`], `bearer`
+    /// for a legacy single token, else the configured names. `[access]` keys are matched against
+    /// this set exactly (case-sensitively); config resolution has already refused two configured
+    /// names that differ only in case.
+    pub fn known_identities(&self) -> HashSet<String> {
+        match self {
+            Auth::None => HashSet::from([String::from("anonymous")]),
+            Auth::Bearer { .. } => HashSet::from([String::from("bearer")]),
+            Auth::Named { users } => users.iter().map(|user| user.name.clone()).collect(),
         }
     }
 }

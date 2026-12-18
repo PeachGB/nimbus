@@ -13,7 +13,6 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 
 [dependencies]
 clap.workspace = true
@@ -23,7 +22,12 @@ nimbus-vault = { version = "0.3.0", path = "../vault/" }
 nimbus-creator = { version = "0.3.0", path = "../creator/" }
 ratatui.workspace = true
 anyhow.workspace = true
-rustyline = "18.0.1"
+# Pinned to the last release that builds on the workspace's Rust 1.88 MSRV: rustyline 18
+# uses File::lock, stabilised in Rust 1.89, and declares no rust-version so Cargo would
+# otherwise resolve it. 17.0.2 has the same Editor/Helper API and locks history with
+# fd-lock; its lower dependency bounds select radix_trie 0.2/endian-type 0.1 and nix 0.30,
+# which build on 1.88 (rustyline 18 required the newer ones).
+rustyline = "=17.0.2"
 
 [dev-dependencies]
 tempfile.workspace = true

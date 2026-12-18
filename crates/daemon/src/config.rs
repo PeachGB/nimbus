@@ -1,14 +1,19 @@
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
+use nimbus_core::session_manager::{identity_collision_key, validate_identity};
 use nimbus_vault::{
     fsutil::{config_dir, resolve_against},
     secret::Secret,
 };
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, path::Path, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
 use tracing::{info, warn};
 
-use crate::auth::AuthConfig;
+use crate::{auth::AuthConfig, schedule::Schedule};
 
 pub const CONFIG_FILE_NAME: &str = "daemon_config.toml";
 
@@ -36,7 +41,8 @@ pub struct Args {
     /// Address to listen on
     #[arg(short, long, value_name = "ADDR")]
     pub bind: Option<SocketAddr>,
-    /// Refuse every write (put/send/delete). Can only be turned on here, never off
+    /// Refuse every write from the HTTP API (put/send/delete/rename). Scheduled jobs still
+    /// run. Can only be turned on here, never off
     #[arg(long)]
     pub read_only: bool,
     /// Require this bearer token, replacing whatever `[auth]` says
@@ -61,6 +67,179 @@ pub struct TlsConfig {
     pub key_file: PathBuf,
 }
 
+/// A `[[jobs]]` entry: a periodic `push` or `pull` between a served vault and a remote
+/// origin config file.
+///
+/// The table is plain data; the scheduler validates it (names, schedule, vault) and builds the
+/// remote origin once at startup before the daemon binds.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JobConfig {
+    /// Unique, non-empty name used to identify the job in logs and `GET /jobs`.
+    pub name: String,
+    /// The `name` of a vault this daemon serves.
+    pub vault: String,
+    /// Path to an origin config TOML file, read like `OriginConfig::from_file`. Relative
+    /// paths resolve against the daemon config file's directory.
+    pub remote: PathBuf,
+    /// Which way objects move: `"push"` or `"pull"`. Kept as a string in the raw config so
+    /// validation can name the offending job and field (TOML parse errors deliberately never
+    /// echo values); [`Direction::parse`] turns it into the runtime enum.
+    pub direction: String,
+    /// 5-field cron expression, evaluated in the host's local time (see [`Schedule`]).
+    pub schedule: String,
+    /// Pass `SyncOptions { force: true }`, overwriting destination files that are newer
+    /// instead of reporting them as conflicts. Defaults to `false`: conflicts are never
+    /// resolved automatically.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// The direction of a scheduled sync, spelled `"push"` or `"pull"` in `daemon_config.toml`
+/// and in `GET /jobs`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    Push,
+    Pull,
+}
+
+impl Direction {
+    /// Parses the configured `direction` value, refusing anything other than `"push"` or
+    /// `"pull"` with a plain message that names the field and the accepted values.
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "push" => Ok(Direction::Push),
+            "pull" => Ok(Direction::Pull),
+            _ => Err(anyhow!(
+                "invalid `direction`: expected \"push\" or \"pull\""
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for Direction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Direction::Push => "push",
+            Direction::Pull => "pull",
+        })
+    }
+}
+
+impl JobConfig {
+    /// Resolves the job's relative `remote` path against `dir`, the daemon config file's
+    /// directory. Everything inside the remote config resolves against that file's own
+    /// directory when it is opened, as everywhere else.
+    fn relative_to(self, dir: &Path) -> Self {
+        JobConfig {
+            remote: resolve_against(dir, self.remote),
+            ..self
+        }
+    }
+}
+
+/// Checks the parts of each job that don't depend on the vaults being loaded. Vault names and
+/// remote origin files are checked by the scheduler before the daemon binds.
+pub(crate) fn validate_jobs(jobs: &[JobConfig]) -> Result<()> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (index, job) in jobs.iter().enumerate() {
+        let label = if job.name.trim().is_empty() {
+            format!("job #{}", index + 1)
+        } else {
+            format!("job '{}'", job.name)
+        };
+        if job.name.trim().is_empty() {
+            return Err(anyhow!("{label}: `name` must not be empty"));
+        }
+        if !seen.insert(job.name.as_str()) {
+            return Err(anyhow!(
+                "two [[jobs]] entries are named '{}': job names must be unique",
+                job.name
+            ));
+        }
+        if job.vault.trim().is_empty() {
+            return Err(anyhow!(
+                "{label}: `vault` must name a vault this daemon serves"
+            ));
+        }
+        if job.remote.as_os_str().is_empty() {
+            return Err(anyhow!(
+                "{label}: `remote` must be the path to an origin config TOML file"
+            ));
+        }
+        Direction::parse(&job.direction).map_err(|error| anyhow!("{label}: {error}"))?;
+        Schedule::parse(&job.schedule)
+            .map_err(|error| anyhow!("{label}: `schedule`: {error:#}"))?;
+    }
+    Ok(())
+}
+
+/// The `[access]` table: a map from identity name to the vault names that identity may see.
+///
+/// Absent means every authenticated identity may use every served vault (the behaviour of
+/// configs written before identities existed). Present means default-deny: an identity not
+/// listed sees no vaults, and each listed identity sees only its granted vaults. A key naming
+/// an identity not configured in `[auth]`, or a vault not served by this daemon, stops startup
+/// with an error naming it. Keys are matched against `[auth]` case-sensitively, and two keys
+/// that differ only in case are refused as duplicates on every platform (identity names become
+/// directories, which collide case-insensitively on Windows and macOS).
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct AccessConfig(pub BTreeMap<String, Vec<String>>);
+
+impl AccessConfig {
+    /// Checks identity names and that every identity is one `[auth]` can authenticate as.
+    /// Keys must be unique even case-insensitively and match a configured identity exactly.
+    /// Unknown vault names need the loaded vaults, so [`crate::state::AppState::load`] checks
+    /// those before the daemon binds.
+    pub fn validate_identities(&self, known: &HashSet<String>) -> Result<()> {
+        let mut seen: HashMap<String, &str> = HashMap::new();
+        for (identity, vaults) in &self.0 {
+            validate_identity(identity)
+                .map_err(|error| anyhow!("access: identity '{identity}': {error}"))?;
+            let key = identity_collision_key(identity);
+            if let Some(previous) = seen.get(&key) {
+                return Err(anyhow!(
+                    "access: identities '{previous}' and '{identity}' differ only in case: \
+                     identity names must be unique even on case-insensitive filesystems"
+                ));
+            }
+            seen.insert(key, identity.as_str());
+            if !known.contains(identity) {
+                if let Some(configured) = known
+                    .iter()
+                    .find(|name| identity_collision_key(name) == identity_collision_key(identity))
+                {
+                    return Err(anyhow!(
+                        "access: identity '{identity}' differs only in case from configured \
+                         identity '{configured}': identity names are matched case-sensitively"
+                    ));
+                }
+                let hint = if known.len() == 1 {
+                    let only = known.iter().next().map(String::as_str).unwrap_or("");
+                    format!(" (the only configured identity is '{only}')")
+                } else {
+                    let mut names: Vec<&str> = known.iter().map(String::as_str).collect();
+                    names.sort();
+                    format!(" (configured identities: {})", names.join(", "))
+                };
+                return Err(anyhow!(
+                    "access: identity '{identity}' is not configured in [auth]{hint}"
+                ));
+            }
+            for vault in vaults {
+                if vault.trim().is_empty() {
+                    return Err(anyhow!(
+                        "access: identity '{identity}': a grant must name a vault, not an empty string"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
@@ -75,6 +254,13 @@ pub struct FileConfig {
     pub auth: Option<AuthConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<TlsConfig>,
+    /// Per-identity vault grants; absent means every identity may use every served vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<AccessConfig>,
+    /// Periodic syncs. Last because it serializes as an array of tables (`[[jobs]]`), which
+    /// TOML requires after every plain value and table in the file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<JobConfig>,
 }
 
 #[derive(Debug)]
@@ -86,6 +272,10 @@ pub struct Config {
     /// `Some` when serving HTTPS.
     pub tls: Option<TlsConfig>,
     pub allow_insecure_http: bool,
+    /// Per-identity vault grants; `None` means unrestricted.
+    pub access: Option<AccessConfig>,
+    /// Validated scheduled syncs; empty disables the scheduler.
+    pub jobs: Vec<JobConfig>,
 }
 
 pub fn default_config_path() -> PathBuf {
@@ -107,13 +297,19 @@ impl TlsConfig {
 }
 
 impl FileConfig {
-    /// Resolves the file's relative paths (`vaults_path`, `[tls]`, `[auth]`'s `token_file`)
-    /// against `dir`, the directory holding the config file. Absolute paths are untouched.
+    /// Resolves the file's relative paths (`vaults_path`, `[tls]`, `[auth]`'s `token_file`,
+    /// each `[[jobs]]` `remote`) against `dir`, the directory holding the config file.
+    /// Absolute paths are untouched.
     fn relative_to(self, dir: &Path) -> Self {
         FileConfig {
             vaults_path: self.vaults_path.map(|path| resolve_against(dir, path)),
             tls: self.tls.map(|tls| tls.relative_to(dir)),
             auth: self.auth.map(|auth| auth.relative_to(dir)),
+            jobs: self
+                .jobs
+                .into_iter()
+                .map(|job| job.relative_to(dir))
+                .collect(),
             ..self
         }
     }
@@ -126,6 +322,8 @@ impl FileConfig {
             allow_insecure_http: None,
             auth: Some(AuthConfig::default()),
             tls: None,
+            access: None,
+            jobs: Vec::new(),
         }
     }
 
@@ -190,6 +388,8 @@ impl Config {
     /// was started; paths given as flags (`--vaults`, `--tls-cert`, `--tls-key`) stay relative
     /// to the current directory, like any command-line path.
     pub fn merge(file: FileConfig, args: &Args, config_path: &Path) -> Result<Self> {
+        // Before path resolution rewrites an empty `remote` into the config directory.
+        validate_jobs(&file.jobs)?;
         let file = file
             .relative_to(&config_dir(config_path).with_context(|| {
                 format!("resolving the directory of {}", config_path.display())
@@ -203,11 +403,20 @@ impl Config {
 
         let auth = match &args.token {
             Some(token) => AuthConfig::Bearer {
+                name: None,
                 token: Some(token.clone()),
                 token_file: None,
+                token_env: None,
             },
             None => file.auth.unwrap_or_default(),
         };
+        // Validate identity names and `[access]` grants against the identities this auth can
+        // produce, before reading any token file or binding. Unknown vault names are checked
+        // in `AppState::load`.
+        let known_identities = auth.known_identities()?;
+        if let Some(access) = &file.access {
+            access.validate_identities(&known_identities)?;
+        }
 
         // Both flags or neither: clap enforces it on the command line, and this catches an
         // `Args` built any other way.
@@ -227,6 +436,8 @@ impl Config {
             auth,
             tls,
             allow_insecure_http: file.allow_insecure_http.unwrap_or(false),
+            access: file.access,
+            jobs: file.jobs,
         })
     }
 
@@ -241,7 +452,8 @@ impl Config {
     pub fn validate(&self) -> Result<Vec<String>> {
         let mut warnings = Vec::new();
         let exposed = !self.bind.ip().is_loopback();
-        let bearer = matches!(self.auth, AuthConfig::Bearer { .. });
+        // Every non-open scheme here sends a bearer token, single or per-user.
+        let bearer = !self.auth.is_open();
         if exposed && bearer && self.tls.is_none() {
             if !self.allow_insecure_http {
                 return Err(anyhow!(

@@ -12,7 +12,6 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 
 [dependencies]
 anyhow.workspace = true
@@ -20,7 +19,9 @@ axum.workspace = true
 axum-server.workspace = true
 chrono.workspace = true
 clap.workspace = true
+croner.workspace = true
 futures.workspace = true
+nimbus-core = { version = "0.3.0", path = "../core/" }
 nimbus-vault = { version = "0.3.0", path = "../vault/" }
 rustls.workspace = true
 serde = { workspace = true, features = ["derive"] }
@@ -30,6 +31,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [dev-dependencies]
+async-trait.workspace = true
 bytes.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true

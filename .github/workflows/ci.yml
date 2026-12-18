@@ -41,6 +41,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      # The workspace includes nimbus-gui, whose Linux backend links fontconfig, FreeType and
+      # xkbcommon (with the X11 backend). Wayland loads libwayland with dlopen, so no Wayland
+      # development package is needed.
+      - name: Install Linux build dependencies for nimbus-gui
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -57,6 +64,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # nimbus-gui is part of the workspace, so building the docs on Linux needs the same
+      # native fontconfig/FreeType/XKB packages as the GUI build.
+      - name: Install Linux build dependencies for nimbus-gui
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev
       - name: Install Rust nightly
         uses: dtolnay/rust-toolchain@nightly
       - name: Run cargo doc
@@ -84,7 +97,82 @@ jobs:
       - name: cargo generate-lockfile
         if: hashFiles('Cargo.lock') == ''
         run: cargo generate-lockfile
+      # nimbus-gui is built and tested in the gui matrix below with the pinned Rust 1.100.1
+      # toolchain; this job keeps the other crates tested on macOS and Windows.
       - name: cargo test --locked
-        run: cargo test --locked --all-features --all-targets
+        run: cargo test --locked --all-features --all-targets --workspace --exclude nimbus-gui
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+  # Builds and tests nimbus-gui on every desktop platform. The workspace already enables
+  # gpui_platform's `runtime_shaders` feature, so macOS compiles its Metal shaders at runtime
+  # and needs no separately downloaded Xcode Metal toolchain. On Windows the D3D11 shaders
+  # are compiled with fxc.exe from the Windows SDK, which the windows-latest image includes.
+  # On Linux the native fontconfig, FreeType and XKB development packages are installed below;
+  # Wayland is loaded with dlopen, so no Wayland development package is needed. The tests use
+  # gpui's headless test platform, so they need no display server (Xvfb) or GPU.
+  gui:
+    name: gui ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@1.100.1
+      - name: cargo generate-lockfile
+        if: hashFiles('Cargo.lock') == ''
+        run: cargo generate-lockfile
+      - name: Build nimbus-gui
+        run: cargo build -p nimbus-gui --locked
+      - name: Test nimbus-gui
+        run: cargo test -p nimbus-gui --locked --all-targets
+      # Exercises the Windows packaging script and WiX source on a real Windows runner.
+      - name: Package Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release -p nimbus-gui --locked
+          ./packaging/windows/build.ps1 -SkipBuild
+      # A stock Windows host has Windows PowerShell 5.1, not pwsh 7, so check the script there too.
+      - name: Package Windows installer (Windows PowerShell 5.1)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./packaging/windows/build.ps1 -SkipBuild
+      # Exercises the macOS packaging script on a real macOS runner: builds the image and
+      # checks its bundle, Info.plist and Applications link with the script's self-checks.
+      - name: Package macOS disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cargo build --release -p nimbus-gui --locked
+          ./packaging/macos/build.sh --skip-build
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+  # Checks the non-GUI crates against their shared Rust 1.88 MSRV. nimbus-gui is excluded
+  # because it requires Rust 1.100; this keeps gpui and its platform dependencies out of the
+  # older toolchain build. --locked keeps Cargo.lock reproducible.
+  msrv:
+    name: msrv 1.88 (non-GUI)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88.0
+      - name: cargo generate-lockfile
+        if: hashFiles('Cargo.lock') == ''
+        run: cargo generate-lockfile
+      - name: Check non-GUI crates on Rust 1.88
+        run: cargo check --workspace --exclude nimbus-gui --locked --all-targets --all-features
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2

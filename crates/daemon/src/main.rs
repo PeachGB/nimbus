@@ -2,6 +2,9 @@ mod api;
 mod auth;
 mod config;
 mod error;
+mod job;
+mod schedule;
+mod scheduler;
 mod server;
 mod state;
 mod tls;
@@ -13,6 +16,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::{
     config::{Args, Config},
+    scheduler::Scheduler,
     state::AppState,
 };
 
@@ -55,21 +59,43 @@ async fn main() -> Result<()> {
         None => None,
     };
 
-    let listener = tokio::net::TcpListener::bind(config.bind)
-        .await
-        .with_context(|| format!("binding {}", config.bind))?;
+    // Validates every job and builds its remote origin before binding too: a bad schedule,
+    // unknown vault or broken remote config must stop startup, not fail on the first run.
+    let scheduler = Scheduler::start(&config, &state)?;
+
+    let listener = match tokio::net::TcpListener::bind(config.bind).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            scheduler.shutdown_and_wait(server::SHUTDOWN_GRACE).await;
+            return Err(error).with_context(|| format!("binding {}", config.bind));
+        }
+    };
     let router = api::router(state);
 
-    match https {
+    // Ctrl-C stops accepting connections and stops scheduling new job runs at the same moment;
+    // the server's grace period and the scheduler's share one deadline (see ShutdownSwitch).
+    let shutdown = {
+        let switch = scheduler.switch();
+        async move {
+            server::ctrl_c().await;
+            switch.begin();
+        }
+    };
+    let serving = match https {
         Some(https) => {
             https
-                .serve(listener, router, server::ctrl_c(), server::SHUTDOWN_GRACE)
+                .serve(listener, router, shutdown, server::SHUTDOWN_GRACE)
                 .await
         }
         None => {
             info!("listening on http://{}", listener.local_addr()?);
-            server::serve_http(listener, router, server::ctrl_c(), server::SHUTDOWN_GRACE).await
+            server::serve_http(listener, router, shutdown, server::SHUTDOWN_GRACE).await
         }
     }
-    .context("serving")
+    .context("serving");
+
+    // Waits for a running sync to reach a safe point within whatever is left of the same
+    // SHUTDOWN_GRACE deadline; logs and exits if it overruns.
+    scheduler.shutdown_and_wait(server::SHUTDOWN_GRACE).await;
+    serving
 }

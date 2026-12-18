@@ -375,7 +375,7 @@ fn a_literal_token_becomes_a_bearer_header() {
 fn a_token_can_come_from_a_file_without_its_trailing_newline() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("token");
-    std::fs::write(&path, "s3cr3t\n").unwrap();
+    crate::fsutil::atomic_write(&path, b"s3cr3t\n", Some(0o600)).unwrap();
 
     let auth = HttpAuth::Bearer {
         token: None,
@@ -400,6 +400,7 @@ fn a_missing_token_file_is_reported_with_its_path() {
 
 #[test]
 fn a_token_can_come_from_the_environment() {
+    let _env = crate::test_env::lock();
     // A name unique to this test: the environment is process-wide and tests share it.
     let name = "NIMBUS_TEST_TOKEN_FROM_ENV";
     unsafe { std::env::set_var(name, "s3cr3t") };
@@ -548,6 +549,71 @@ async fn put_rejects_names_that_are_not_one_path_component() {
     }
     // Rejected before anything was sent.
     put.assert_hits(0);
+}
+
+#[tokio::test]
+async fn rename_normalizes_content_hash_like_get() {
+    let server = MockServer::start();
+    for id in ["from-json", "from-header", "from-etag"] {
+        server.mock(|when, then| {
+            when.method(Method::POST).path(format!("/rename/{id}"));
+            let then = then.status(200);
+            match id {
+                "from-json" => then.json_body(serde_json::json!({
+                    "Leaf": {"name": "new", "id": "new",
+                             "meta": {"size": 3, "content_type": null, "modified": null,
+                                      "content_hash": SHA.to_ascii_uppercase(), "extra": {}}}
+                })),
+                "from-header" => then
+                    .header(crate::CONTENT_HASH_HEADER, SHA.to_ascii_uppercase())
+                    .json_body(serde_json::json!({
+                        "Leaf": {"name": "new", "id": "new",
+                                 "meta": {"size": 3, "content_type": null, "modified": null,
+                                          "extra": {}}}
+                    })),
+                _ => then
+                    .header("ETag", format!("\"{SHA}\""))
+                    .json_body(serde_json::json!({
+                        "Leaf": {"name": "new", "id": "new",
+                                 "meta": {"size": 3, "content_type": null, "modified": null,
+                                          "extra": {}}}
+                    })),
+            };
+        });
+    }
+    let dir = server.mock(|when, then| {
+        when.method(Method::POST).path("/rename/dir");
+        then.status(200)
+            .header(crate::CONTENT_HASH_HEADER, SHA)
+            .json_body(serde_json::json!({
+                "Branch": {"name": "dir", "id": "dir",
+                           "meta": {"size": 0, "content_type": null, "modified": null,
+                                    "content_hash": SHA, "extra": {}},
+                           "children": null}
+            }));
+    });
+    let origin = make_origin(&server)
+        .with_rename_url(Some("/rename/{id}".to_string()))
+        .unwrap();
+
+    for id in ["from-json", "from-header", "from-etag"] {
+        let moved = origin
+            .rename(&ObjectId::from(id), &ObjectId::from(""), "new")
+            .await
+            .unwrap();
+        assert_eq!(
+            moved.get_meta().unwrap().content_hash.as_deref(),
+            Some(SHA),
+            "{id}"
+        );
+    }
+    let moved = origin
+        .rename(&ObjectId::from("dir"), &ObjectId::from(""), "new")
+        .await
+        .unwrap();
+    assert!(matches!(moved, Object::Branch { .. }));
+    assert_eq!(moved.get_meta().unwrap().content_hash, None);
+    dir.assert();
 }
 
 #[tokio::test]
@@ -744,4 +810,136 @@ fn origin_with_auth(auth: &HttpAuth) -> VaultResult<OriginHTTP> {
         "/delete/{id}".to_string(),
     )
     .with_auth(auth)
+}
+
+// --- content hashes ---
+
+const SHA: &str = "abababababababababababababababababababababababababababababababab";
+
+fn leaf_with_meta(name: &str, meta: Metadata) -> Object {
+    Object::Leaf {
+        name: name.to_string(),
+        id: ObjectId::from(name),
+        meta,
+    }
+}
+
+#[tokio::test]
+async fn get_reads_content_hash_from_json_header_or_a_sha256_shaped_etag() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(Method::GET).path("/get/from-json");
+        then.status(200).json_body(serde_json::json!({
+            "Leaf": {"name": "f", "id": "from-json",
+                     "meta": {"size": 3, "content_type": null, "modified": null,
+                              "content_hash": SHA.to_ascii_uppercase(), "extra": {}}}
+        }));
+    });
+    server.mock(|when, then| {
+        when.method(Method::GET).path("/get/from-header");
+        then.status(200)
+            .header(crate::CONTENT_HASH_HEADER, SHA.to_ascii_uppercase())
+            .json_body(serde_json::json!({
+                "Leaf": {"name": "f", "id": "from-header",
+                         "meta": {"size": 3, "content_type": null, "modified": null, "extra": {}}}
+            }));
+    });
+    server.mock(|when, then| {
+        when.method(Method::GET).path("/get/from-etag");
+        then.status(200)
+            .header("ETag", format!("\"{SHA}\""))
+            .json_body(serde_json::json!({
+                "Leaf": {"name": "f", "id": "from-etag",
+                         "meta": {"size": 3, "content_type": null, "modified": null, "extra": {}}}
+            }));
+    });
+    let origin = make_origin(&server);
+
+    for id in ["from-json", "from-header", "from-etag"] {
+        let got = origin.get(&ObjectId::from(id)).await.unwrap();
+        assert_eq!(
+            got.get_meta().unwrap().content_hash.as_deref(),
+            Some(SHA),
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn get_ignores_md5_etags_and_directories_never_carry_a_content_hash() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(Method::GET).path("/get/md5");
+        then.status(200)
+            .header("ETag", "\"5d41402abc4b2a76b9719d911017c592\"")
+            .json_body(serde_json::json!({
+                "Leaf": {"name": "f", "id": "md5",
+                         "meta": {"size": 3, "content_type": null, "modified": null, "extra": {}}}
+            }));
+    });
+    server.mock(|when, then| {
+        when.method(Method::GET).path("/get/dir");
+        then.status(200)
+            .header(crate::CONTENT_HASH_HEADER, SHA)
+            .header("ETag", format!("\"{SHA}\""))
+            .json_body(serde_json::json!({
+                "Branch": {"name": "dir", "id": "dir",
+                           "meta": {"size": 0, "content_type": null, "modified": null, "extra": {}},
+                           "children": null}
+            }));
+    });
+    let origin = make_origin(&server);
+
+    let file = origin.get(&ObjectId::from("md5")).await.unwrap();
+    assert_eq!(file.get_meta().unwrap().content_hash, None);
+    let dir = origin.get(&ObjectId::from("dir")).await.unwrap();
+    assert!(matches!(dir, Object::Branch { .. }));
+    assert_eq!(dir.get_meta().unwrap().content_hash, None);
+}
+
+#[tokio::test]
+async fn list_reads_each_entrys_json_content_hash_and_ignores_the_list_etag() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(Method::GET).path("/list/dir");
+        then.status(200)
+            .header("ETag", format!("\"{SHA}\""))
+            .json_body(serde_json::json!([
+                {"Leaf": {"name": "a", "id": "a",
+                          "meta": {"size": 1, "content_type": null, "modified": null,
+                                   "content_hash": SHA, "extra": {}}}},
+                {"Leaf": {"name": "b", "id": "b",
+                          "meta": {"size": 1, "content_type": null, "modified": null, "extra": {}}}}
+            ]));
+    });
+    let origin = make_origin(&server);
+    let objects = origin.list(&ObjectId::from("dir")).await.unwrap();
+    let a = objects.iter().find(|o| o.get_name() == "a").unwrap();
+    let b = objects.iter().find(|o| o.get_name() == "b").unwrap();
+    assert_eq!(a.get_meta().unwrap().content_hash.as_deref(), Some(SHA));
+    assert_eq!(b.get_meta().unwrap().content_hash, None);
+}
+
+#[tokio::test]
+async fn send_carries_the_objects_content_hash_header() {
+    let server = MockServer::start();
+    let mock = server.mock(|when, then| {
+        when.method(Method::PUT)
+            .path("/send/f1")
+            .header(crate::CONTENT_HASH_HEADER, SHA)
+            .body("data");
+        then.status(200);
+    });
+    let origin = make_origin(&server);
+    let mut meta = Metadata::new();
+    meta.set_content_hash(SHA.to_string());
+    let object = leaf_with_meta("f1", meta);
+    origin
+        .send(
+            &object,
+            Box::pin(stream::iter(vec![Ok(Bytes::from_static(b"data"))])),
+        )
+        .await
+        .unwrap();
+    mock.assert();
 }

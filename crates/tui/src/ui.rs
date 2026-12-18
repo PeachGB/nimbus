@@ -1,3 +1,4 @@
+use nimbus_core::queue::JobProgress;
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Flex, Layout, Rect},
@@ -18,7 +19,13 @@ impl Widget for &mut App {
     fn render(self, area: Rect, buf: &mut Buffer) {
         // The footer grows for a long message rather than truncating it — origin errors are
         // routinely longer than a terminal is wide, and a half-shown error is a useless one.
-        let footer_height = footer_lines(self, area.width).len().clamp(1, 4) as u16;
+        // Status/modal text is capped at four lines; a running job may add one bar row above it.
+        let (lines, has_job_bar) = footer_lines_and_job(self, area.width);
+        let status_height = lines
+            .len()
+            .saturating_sub(usize::from(has_job_bar))
+            .clamp(1, 4);
+        let footer_height = (status_height + usize::from(has_job_bar)) as u16;
         let [header_area, main_area, footer_area] = Layout::vertical([
             Constraint::Length(3),
             Constraint::Min(0),
@@ -34,7 +41,7 @@ impl Widget for &mut App {
             _ => {}
         }
 
-        render_footer(self, footer_area, buf);
+        render_footer(lines, footer_area, buf);
 
         // Drawn last so it sits on top of whichever list is underneath.
         if let Some(scroll) = self.help {
@@ -58,52 +65,66 @@ fn render_header(app: &App, area: Rect, buf: &mut Buffer) {
     Paragraph::new("").block(block).render(area, buf);
 }
 
-fn render_footer(app: &App, area: Rect, buf: &mut Buffer) {
-    Paragraph::new(footer_lines(app, area.width)).render(area, buf);
+fn render_footer(lines: Vec<Line<'static>>, area: Rect, buf: &mut Buffer) {
+    Paragraph::new(lines).render(area, buf);
 }
 
-/// Builds the footer's content, pre-wrapped to `width`. Split out from rendering so the layout
-/// can ask how tall it needs to be before handing it an area.
-fn footer_lines(app: &App, width: u16) -> Vec<Line<'static>> {
+/// Builds the footer's content, pre-wrapped to `width`, and whether a running-job row was
+/// inserted at the top. Split out from rendering so the layout can ask how tall it needs to be
+/// before handing it an area: the status/modal portion is capped at four lines, and a job bar
+/// is allowed one extra row only when it is actually present.
+fn footer_lines_and_job(app: &App, width: u16) -> (Vec<Line<'static>>, bool) {
     let width = width as usize;
 
     // Outranks everything else in the bar: it's a question blocking every other key, and it's
     // about to destroy something, so it gets the line to itself in a colour nothing else uses.
     if let Some(confirm) = &app.confirm {
-        return styled_lines(
-            &confirm.prompt,
-            width,
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        return (
+            styled_lines(
+                &confirm.prompt,
+                width,
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            false,
         );
     }
 
     if let Some(buffer) = &app.command {
-        return vec![Line::from(Span::styled(
-            format!(":{buffer}"),
-            Style::default().fg(Color::Yellow),
-        ))];
+        return (
+            vec![Line::from(Span::styled(
+                format!(":{buffer}"),
+                Style::default().fg(Color::Yellow),
+            ))],
+            false,
+        );
     }
 
     if app.filtering {
-        return vec![Line::from(Span::styled(
-            format!("/{}", app.filter.clone().unwrap_or_default()),
-            Style::default().fg(Color::Yellow),
-        ))];
+        return (
+            vec![Line::from(Span::styled(
+                format!("/{}", app.filter.clone().unwrap_or_default()),
+                Style::default().fg(Color::Yellow),
+            ))],
+            false,
+        );
     }
 
     if let Some(prompt) = &app.rename {
         // The old name is kept on screen next to the field being edited, so it stays clear
         // which object is being renamed once the input has been edited away from it.
-        return vec![Line::from(vec![
-            Span::styled(
-                format!("rename {} to: ", prompt.original),
-                Style::default().fg(Color::DarkGray),
-            ),
-            Span::styled(
-                format!("{}_", prompt.input),
-                Style::default().fg(Color::Yellow),
-            ),
-        ])];
+        return (
+            vec![Line::from(vec![
+                Span::styled(
+                    format!("rename {} to: ", prompt.original),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    format!("{}_", prompt.input),
+                    Style::default().fg(Color::Yellow),
+                ),
+            ])],
+            false,
+        );
     }
 
     // What's on the clipboard outranks the keybinding hints — it's transient state the user
@@ -128,38 +149,134 @@ fn footer_lines(app: &App, width: u16) -> Vec<Line<'static>> {
         _ => "",
     };
 
-    let Some(status) = &app.status else {
-        let mut spans = Vec::new();
-        if !pending.is_empty() {
+    let mut lines = match &app.status {
+        None => {
+            let mut spans = Vec::new();
+            if !pending.is_empty() {
+                spans.push(Span::styled(
+                    pending,
+                    Style::default()
+                        .fg(Color::Magenta)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
             spans.push(Span::styled(
-                pending,
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
+                hints.to_string(),
+                Style::default().fg(Color::DarkGray),
             ));
+            vec![Line::from(spans)]
         }
-        spans.push(Span::styled(
-            hints.to_string(),
-            Style::default().fg(Color::DarkGray),
-        ));
-        return vec![Line::from(spans)];
+        Some(status) => {
+            // The clipboard indicator is dropped when the status message had to wrap; it's
+            // ambient state, and the message is the thing that just happened.
+            let mut lines = styled_lines(status, width, Style::default().fg(Color::Yellow));
+            if !pending.is_empty() && lines.len() == 1 {
+                lines[0].spans.insert(
+                    0,
+                    Span::styled(
+                        pending,
+                        Style::default()
+                            .fg(Color::Magenta)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                );
+            }
+            lines
+        }
     };
 
-    // The clipboard indicator is dropped when the status message had to wrap; it's ambient
-    // state, and the message is the thing that just happened.
-    let mut lines = styled_lines(status, width, Style::default().fg(Color::Yellow));
-    if !pending.is_empty() && lines.len() == 1 {
-        lines[0].spans.insert(
-            0,
-            Span::styled(
-                pending,
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
-            ),
+    // The running job's bar sits above the status/hints, below every modal prompt handled
+    // above, so it stays visible while the user works but never hides a question.
+    let mut has_job_bar = false;
+    if let Some(job) = app.jobs.running() {
+        let text = job_progress_text(
+            &job.progress,
+            app.jobs.waiting(),
+            job.cancel_requested,
+            width,
         );
+        if !text.is_empty() {
+            lines.insert(
+                0,
+                Line::from(Span::styled(
+                    text,
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )),
+            );
+            has_job_bar = true;
+        }
     }
-    lines
+    (lines, has_job_bar)
+}
+
+/// Width of the bar when the footer has room for it.
+const PROGRESS_BAR_WIDTH: usize = 20;
+
+/// A fixed-width block bar: filled cells for `fraction`, empty cells otherwise. An unknown
+/// fraction draws an empty bar (the text beside it says `working`); a zero width draws nothing.
+fn progress_bar(fraction: Option<f32>, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let filled = match fraction {
+        Some(fraction) => ((fraction.clamp(0.0, 1.0) * width as f32).round() as usize).min(width),
+        None => 0,
+    };
+    (0..width)
+        .map(|cell| if cell < filled { '█' } else { '░' })
+        .collect()
+}
+
+/// The footer text for the running job: bar, percentage (or `working`), the current file and
+/// how many jobs wait behind it, marked `cancelling` once Esc asked it to stop. Always fits
+/// within `width` columns and never panics at zero width.
+fn job_progress_text(
+    progress: &JobProgress,
+    waiting: usize,
+    cancel_requested: bool,
+    width: usize,
+) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let fraction = progress.fraction();
+    let mut body = match fraction {
+        Some(fraction) => {
+            let percent = format!("{}%", (fraction * 100.0).round() as u32);
+            if cancel_requested {
+                format!("cancelling — {percent}")
+            } else {
+                percent
+            }
+        }
+        None if cancel_requested => "cancelling".to_string(),
+        None => "working".to_string(),
+    };
+    if let Some(file) = &progress.current_file {
+        body.push(' ');
+        body.push_str(&file.display().to_string());
+    }
+    if waiting > 0 {
+        body.push_str(&format!(" — {waiting} queued"));
+    }
+    let bar_width = if width >= PROGRESS_BAR_WIDTH + 8 {
+        PROGRESS_BAR_WIDTH
+    } else if width >= 8 {
+        width / 3
+    } else {
+        0
+    };
+    let bar = progress_bar(fraction, bar_width);
+    let full = if bar.is_empty() {
+        body
+    } else {
+        format!("{bar} {body}")
+    };
+    widgets::pad_or_truncate(&full, width)
+        .trim_end()
+        .to_string()
 }
 
 fn styled_lines(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
@@ -213,6 +330,10 @@ fn render_help(area: Rect, scroll: u16, buf: &mut Buffer) {
         entry(
             "←/esc  or  h",
             "go up a directory, or back to the vault list",
+        ),
+        entry(
+            "esc",
+            "cancel the running background job (else go up, clear the filter or close help)",
         ),
         entry("q  /  ctrl-c", "quit"),
     ]);
@@ -293,6 +414,9 @@ fn render_help(area: Rect, scroll: u16, buf: &mut Buffer) {
         entry(":", "open the command line"),
         entry("?", "toggle this help"),
     ]);
+    lines.extend(note(
+        "Long operations run in the background with a progress bar in the footer; `esc` cancels the running job while it works. Up to 16 more jobs can wait behind it.",
+    ));
     lines.extend(note(
         "Forgetting a vault only unregisters it — its config file and everything in its origin are left where they are.",
     ));

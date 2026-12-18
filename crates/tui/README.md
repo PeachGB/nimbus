@@ -2,7 +2,7 @@
 
 A ranger-style terminal file manager over nimbus vaults: a list of registered vaults, and inside
 each one a browsable object tree, backed by any [`nimbus-vault`](https://github.com/PeachGB/nimbus/tree/main/crates/vault) origin — a local
-directory, an HTTP API, a shell command, or another vault. Every operation goes through
+directory, an HTTP API, an S3-compatible bucket, a shell command, or another vault. Every operation goes through
 [`nimbus-core`](https://github.com/PeachGB/nimbus/tree/main/crates/core)'s `App`, so the TUI and [`nimbus-cli`](https://github.com/PeachGB/nimbus/tree/main/crates/cli) do the same things by the
 same code path.
 
@@ -37,6 +37,10 @@ Registering vaults is what turns it into a sync tool, and it's opt-in — add on
 somewhere else the files should go. `default_local_vault = false` goes the other way and keeps it
 off your filesystem entirely.
 
+> New in 0.4.0 (unreleased): long operations run from a bounded background queue with a
+> progress bar, and `Esc` cancels the running job. Until then, build from a checkout:
+> `cargo install --path crates/tui` (or `cargo run -p nimbus-tui`).
+
 ## Keys
 
 ### Navigation
@@ -45,7 +49,8 @@ off your filesystem entirely.
 |-----|------|
 | `↑`/`↓` or `k`/`j` | move the selection |
 | `→`/`Enter` or `l` | enter a vault or directory, or open a file |
-| `←`/`Esc` or `h` | go up a directory, or back to the vault list |
+| `←` or `h` | go up a directory, or back to the vault list |
+| `Esc` | cancel the running background job, or clear a filter / close a prompt; otherwise go up (on the vault list, quit when nothing is running) |
 | `q` / `Ctrl-C` | quit |
 
 ### Opening files
@@ -77,8 +82,12 @@ when nothing is marked. Marks and filters are dropped when you leave the directo
 | `d` | cut the marked objects, or the cursor |
 | `p` | paste into the directory you're browsing |
 
-The clipboard holds fully-qualified `vault:/path` specs, so navigating to a **different vault**
-before pasting is what makes a cross-vault copy or move. Directories are copied recursively.
+The clipboard remembers each yanked entry with the vault **registration** it came from and its
+path inside that vault, so navigating to a **different vault** before pasting is what makes a
+cross-vault copy or move. That binding matters: if a vault is forgotten and another is registered
+under the same name before you paste, the paste is refused with `vault '<name>' was forgotten or
+replaced after this was planned — nothing was changed` and neither vault is touched. Forgetting
+a vault does not clear the clipboard. Directories are copied recursively.
 
 While something is held, the footer leads with `[copy: <what>]` or `[cut: <what>]` — the pending
 `p` is the one piece of state you can't see anywhere else in the list, and it survives walking
@@ -93,9 +102,15 @@ out of the vault you yanked from, which is exactly when you need reminding of it
 | `c` / `F2` | rename the selected object |
 | `x` / `Del` | delete marked objects, or the cursor — asks first |
 
+A confirmed delete remembers whether each object was a file or a folder: if the path has
+changed kind by the time the queued delete runs (a file replaced by a folder, say), that
+object is left alone, the error says why, and the rest of that delete stops there.
+
 `c` opens a prompt pre-filled with the object's **current** name, so a rename is an edit rather
 than a retype — changing an extension or adding a suffix costs a few keys. `Enter` applies it,
 `Esc` abandons it, and submitting the name unchanged is a silent no-op rather than an error.
+In filesystem vaults on Linux, Windows and macOS, rename refuses an occupied destination
+even if another writer claimed it after Nimbus checked the folder.
 
 `a` and `t` pre-fill the `:` command line instead: a new object's name has to be typed from
 scratch either way, so there'd be nothing for a dedicated prompt to offer.
@@ -126,6 +141,11 @@ each group rather than burying every directory at the bottom.
 Forgetting a vault only unregisters it — its config file and everything in its origin are left
 where they are.
 
+Registering a vault again from the same config path reloads it. If it is the vault you are
+browsing, the view returns to the vault list with its listing, marks and any filter cleared,
+since the old listing belonged to the previous registration. Registering a different vault
+leaves the current vault view as it is.
+
 ## The `:` command line
 
 `:` accepts the same commands as `nimbus-cli`, with the same syntax:
@@ -143,6 +163,60 @@ line, the keybindings, and the help overlay's COMMANDS section all come from one
 can't drift apart. `:help` (or `?`) opens the overlay; it's intercepted before clap, which would
 otherwise render help as a parse *error* whose multi-line text is unreadable in a one-line status
 bar.
+
+## Background jobs
+
+Long operations run in the background instead of freezing the screen. When you press `p` to
+paste or submit `:put`, `:get`, `:cp`, `:mv`, `:mkdir`, `:touch`, `:rename`, `:delete`, `:push` or
+`:pull`, the operation is resolved against the session now, placed on a first-in-first-out queue
+and run as a `tokio` task on the lock-free `AppHandle`. A pasted entry keeps the source vault
+binding captured when you yanked it, while the destination is the vault and directory you're in
+at paste time; every other operation binds each vault it touches (including `LOCAL` for
+`put`/`get`/`push`/`pull`) to the registration that is open then. You can keep browsing,
+filtering and marking while it works; navigating elsewhere doesn't retarget a queued or running
+operation. Forgetting a vault and registering another under the same name (or re-registering it)
+makes a paste from that yanked entry refuse immediately with `vault '<name>' was forgotten or
+replaced after this was planned — nothing was changed`, leaving the clipboard, both vaults and
+the destination untouched; a job already queued for the vault refuses with the same message when
+it runs. A new action planned after re-registration binds the replacement and runs normally, with
+`put`/`get` paths checked against the replacement's local root. Only one job runs at a time and
+up to 16 more can wait (`nimbus_core::queue::MAX_QUEUED_JOBS`); a further action is refused with
+a plain message and leaves the clipboard and marks untouched.
+
+The footer shows a progress bar for the running job, with its percentage from byte totals when
+they're known or from the file count when byte sizes are unknown (plain `working` until any total
+is known), the current file and how many jobs are queued. A confirmation, `:` command, filter or
+rename prompt still takes the footer over while it's open. When a job finishes the visible
+listing refreshes and the status bar says what happened (`copied ok`, `moved ok`, the origin's
+error, or `cancelled`). The last 20 finished jobs are kept in the queue history.
+
+`Esc` cancels the running job when no higher-priority prompt or overlay is open (a pending
+confirmation, the `:` line, the `/` filter, the rename prompt and the help overlay consume `Esc`
+first; `←`/`h` still just navigate back). The status says `cancelling` until the job stops, then
+`cancelled`. Quitting (`q`/Ctrl-C, or `Esc` on the vault list with nothing running) cancels any
+queued jobs and the running one and waits for its cleanup before leaving the terminal, so it
+can't abort a write part-way; the same cleanup runs and the error is returned if drawing the
+screen or reading input fails. Cancelling copies and moves checks between files, for each stream
+chunk and again after the final chunk before reporting success or starting to remove a move's
+source, so the existing partial-copy cleanup runs and a move cancelled during the copy leaves
+its source intact. Once a move starts removing the source it finishes that walk rather than
+stopping halfway. Each file in a folder is re-read just before it is copied (one extra `get` per
+file), so an edit made after the folder was listed is copied with its own modification time and
+the source file is still removed. Items added to the source after the listing, or edited after
+they were re-read, are kept and reported as a partial completion. A queued job cancelled before
+it starts never runs, and jobs waiting behind a cancelled one carry on in order. Paste runs its entries as one job that stops at the first
+failure; a cut clipboard clears only when the whole batch succeeds. Confirming a delete of
+several marked objects is likewise one job, accepted or refused as a whole.
+
+Limits:
+
+- `push`/`pull` can be cancelled while queued or while waiting for the write gate, but not
+  partway through a sync: `Vault`'s sync API has no progress or cancellation hook.
+- `delete` and a native `rename` are single origin calls, so they stop only if cancelled before
+  that call starts. A rename that falls back to copy-then-delete is cancellable like any copy
+  until it starts removing the old name.
+- `put`/`get`/`cp`/`mv` and upload/download copy the file or tree while checking the cancellation
+  token; they are not interrupted inside a single blocking origin call such as an HTTP request.
 
 ## Paths
 
@@ -163,8 +237,12 @@ than overwritten.
 ## Opening files
 
 All three keys fetch the file to a temp copy first; they differ in what they hand it to.
+The copy keeps the object's name, so on Windows an object whose name contains a reserved
+character such as `|` cannot be opened: the fetch fails with a plain error before any app is
+chosen.
 
-`Enter` uses the OS default handler (`xdg-open`/`open`/`start`), falling back to `$EDITOR` (then
+`Enter` uses the OS default handler (`xdg-open` on Linux, `open` on macOS, `ShellExecuteW` on
+Windows), falling back to `$EDITOR` (then
 `$VISUAL`, then `vi`/`notepad`) when there's no working association. `e` skips the association and
 goes straight to that same editor — the answer for a file the OS would rather give to a GUI app,
 or has no answer for at all. On exit, any edit from either is **written back** to the object's
@@ -181,7 +259,9 @@ Before handing over the terminal, `r` checks that the bytes are something this m
 actually execute: a `#!` shebang line, or a native binary for *this* platform (ELF on Linux,
 Mach-O on macOS, `.exe`/`.com` with an `MZ` header plus `.bat`/`.cmd` on Windows). A document, or
 a binary built for another OS, gets `X isn't a program` instead of a bare `Exec format error` from
-the kernel — and isn't made executable on the way.
+the kernel — and isn't made executable on the way. On Windows a `.bat`/`.cmd` is run through
+`cmd.exe` with its path quoted and each `%` escaped, so `&`, `|` and `%` in the downloaded name
+stay literal.
 
 None of the three is guaranteed to detach from the terminal — a `.desktop` entry can carry
 `Terminal=true` (nvim's ships with it), and without a terminal-emulator wrapper `xdg-open` execs
@@ -234,25 +314,33 @@ Everything the TUI launches is in this process's group, so the terminal's signal
 ## What's here
 
 - **`app.rs`** — `App`: the state machine. Holds the `nimbus-core::App`, the vault/object
-  listings, the clipboard, marks, filter, sort, and any pending confirmation or embedded wizard.
-  It opens on its own vault picker, so it deliberately doesn't call `restore_session()` — and
-  `nimbus-core`'s `save()` leaves an unrestored session untouched, so browsing here doesn't wipe
-  where [`nimbus-cli`](https://github.com/PeachGB/nimbus/tree/main/crates/cli) was standing.
+  listings, the clipboard, marks, filter, sort, any pending confirmation or embedded wizard, and
+  the `nimbus_core::queue::JobQueue` plus its event receiver. It opens on its own vault picker, so
+  it deliberately doesn't call `restore_session()` — and `nimbus-core`'s `save()` leaves an
+  unrestored session untouched, so browsing here doesn't wipe where
+  [`nimbus-cli`](https://github.com/PeachGB/nimbus/tree/main/crates/cli) was standing.
   `visible: Vec<usize>` indexes into `objects` and is what the list selects against, so the
   filter and sort work without disturbing what the vault actually reported; anything reading the
-  selection must go through `selected_object()`.
+  selection must go through `selected_object()`. Mutating `AppEvent`s are resolved with
+  `nimbus.plan_*` (capturing each vault's registration binding) and queued; job completions
+  refresh the listing and set the status, and `Esc` cancels the running job.
 - **`event.rs`** — `AppEvent` (the command grammar, see above) and `EventHandler`: the
   tick + crossterm event thread, with `suspend`/`resume` for handing the terminal to a child, and
-  the signal watcher behind [Job control](#job-control).
+  the signal watcher behind [Job control](#job-control). Its channel is a `tokio` channel, so
+  `App::handle_events` waits on terminal and background-job events together without blocking a
+  runtime worker thread.
 - **`command.rs`** — parses a typed `:` line into an `AppEvent` via clap, and generates the help
   overlay's command list from the same definitions.
 - **`ui.rs`** — header, footer and help overlay. The footer is built by `footer_lines()` and the
   layout asks it for its height first, so a long error wraps across up to four lines instead of
-  being truncated at the terminal edge.
+  being truncated at the terminal edge; when a job is running its progress bar, current file and
+  queued count sit above those lines as a fifth row, after every modal prompt.
 - **`ui/widgets/`** — the vault and object lists, including the size/modified columns, mark
   indicators, and middle-eliding name truncation (which keeps a file's extension visible).
-- **`opener.rs`** — executable sniffing and launching, the OS-default opener, and the `$EDITOR`
-  fallback.
+- **`opener.rs`** — `wait_for_key`, which holds the terminal after a program run with `r` until
+  a key is pressed. Executable sniffing and launching, the OS-default opener, the `$EDITOR`
+  fallback and the private scratch directory are shared with the other frontends, in
+  [`nimbus_core::opener`](https://github.com/PeachGB/nimbus/tree/main/crates/core#whats-here).
 
 The vault creation wizard ([`nimbus-creator`](https://github.com/PeachGB/nimbus/tree/main/crates/creator)) is driven from this crate's own event
 loop rather than its blocking `run()` entry point, so the two never compete for terminal input.
@@ -266,9 +354,9 @@ would quietly rejoin the next bulk operation.
 
 ## Known limits
 
-- **Every operation blocks the event loop.** Transfers are awaited inline, so the UI freezes for
-  the duration with no progress and no cancel. Imperceptible against a local directory; against a
-  slow HTTP origin a large transfer looks like a hang.
+- **Background jobs have the limits above:** one runs at a time, 16 may wait, `push`/`pull`
+  can't be interrupted mid-sync, and `delete`/native renames only cancel before their single
+  origin call starts. Progress updates are coalesced/bounded rather than queueing up.
 - `fetch_object_bytes` collects `Origin::fetch`'s stream into one `Vec<u8>` rather than
   streaming it to the temp copy, so opening a large file costs its full size in memory.
 - No undo and no trash.
@@ -276,8 +364,8 @@ would quietly rejoin the next bulk operation.
 ## Testing against other origins
 
 To drive it against origins other than a plain filesystem, see
-[`crates/cli/test/`](https://github.com/PeachGB/nimbus/blob/main/crates/cli/test/README.md), which holds a vault config per origin type (`crypt` included; `fs`,
-`http`, `command`, and a vault wrapping another vault) along with reference `http`/`command`
+[`crates/cli/test/`](https://github.com/PeachGB/nimbus/blob/main/crates/cli/test/README.md), which holds a vault config for several origin types (`crypt` included; `fs`,
+`http`, `command`, and a vault wrapping another vault; the `s3` origin is exercised in `nimbus-vault`'s tests against an in-memory store and a fake HTTP S3 server) along with reference `http`/`command`
 origin implementations. Their paths are relative to each config file, so they work from any directory.
 
 ## License

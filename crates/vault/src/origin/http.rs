@@ -1,11 +1,12 @@
 use futures::StreamExt;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use crate::secret::Secret;
 
+use crate::origin::http_client::{ClientSettings, build_client};
 pub use crate::origin::tls::HttpTls;
-use crate::origin::tls::{ServerTrust, require_https};
+use crate::origin::tls::require_https;
 use crate::{
     VaultResult,
     error::VaultError,
@@ -125,7 +126,7 @@ fn resolve_secret(
                 VaultError::Generic(format!("auth: environment variable '{name}' is not set"))
             })?
             .into(),
-        (None, None, Some(path)) => crate::fsutil::read_secret_zeroizing(path)
+        (None, None, Some(path)) => crate::fsutil::read_token_file(path)
             .map_err(|e| VaultError::Generic(format!("auth: reading {}: {e}", path.display())))?
             .into(),
         (None, None, None) => {
@@ -146,53 +147,6 @@ fn resolve_secret(
         ));
     }
     Ok(secret)
-}
-
-/// How long to wait for a connection to the server before giving up.
-const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-/// How long a request may go without receiving *any* bytes. An idle timeout, not a total one,
-/// so a large transfer that keeps moving is never cut off. A stalled server, though, no longer
-/// hangs the CLI/TUI forever.
-const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Everything the HTTP client is built from. Kept as one value so every `with_*` builder
-/// rebuilds the client from all of it: setting timeouts after TLS (or the reverse) can't drop
-/// the other.
-#[derive(Clone)]
-struct ClientSettings {
-    connect_timeout: std::time::Duration,
-    read_timeout: std::time::Duration,
-    trust: Option<ServerTrust>,
-}
-
-impl Default for ClientSettings {
-    fn default() -> Self {
-        ClientSettings {
-            connect_timeout: CONNECT_TIMEOUT,
-            read_timeout: READ_TIMEOUT,
-            trust: None,
-        }
-    }
-}
-
-fn build_client(settings: &ClientSettings) -> VaultResult<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(settings.connect_timeout)
-        .read_timeout(settings.read_timeout);
-    match &settings.trust {
-        None => {}
-        Some(ServerTrust::Ca(certificates)) => {
-            builder = builder.tls_built_in_root_certs(false);
-            for certificate in certificates {
-                builder = builder.add_root_certificate(certificate.clone());
-            }
-        }
-        Some(ServerTrust::Pin(pin)) => {
-            builder =
-                builder.use_preconfigured_tls(crate::origin::tls::pinned_client_config(*pin)?);
-        }
-    }
-    Ok(builder.build()?)
 }
 
 /// Everything that can't appear raw inside one URL path segment. `/` is deliberately absent:
@@ -475,12 +429,47 @@ impl OriginHTTP {
             ))),
         }
     }
+}
 
-    async fn get_json<T: DeserializeOwned>(&self, template: &str, id: &ObjectId) -> VaultResult<T> {
-        let url = self.url(template, id);
-        let response = self.execute(self.client.get(&url), &url).await?;
-        Ok(response.json().await?)
+/// Normalizes the JSON-supplied `Meta.content_hash` and, when response headers are available
+/// (a single-object `get`), fills a missing hash from `x-nimbus-content-hash` or a valid 64-hex
+/// `ETag`. A list response has one ETag/header for the whole array, so callers pass `None`
+/// there rather than attaching it to every object. Directories never carry a content hash.
+fn apply_content_hash(object: &mut Object, headers: Option<&reqwest::header::HeaderMap>) {
+    let from_header = headers.and_then(|headers| {
+        headers
+            .get(crate::CONTENT_HASH_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(crate::content_hash::normalize)
+    });
+    let from_etag = headers.and_then(|headers| {
+        headers
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .and_then(content_hash_from_etag)
+    });
+    match object {
+        Object::Leaf { meta, .. } => {
+            let existing = meta
+                .content_hash
+                .as_deref()
+                .and_then(crate::content_hash::normalize);
+            meta.content_hash = existing.or(from_header).or(from_etag);
+        }
+        Object::Branch { meta, .. } => meta.content_hash = None,
+        Object::Root { .. } => {}
     }
+}
+
+/// Reads a valid SHA-256 out of an ETag: unquoted, weak prefix and `sha256:` labels are
+/// stripped, and anything that isn't exactly 64 hex characters (such as an MD5 ETag) yields
+/// `None`.
+fn content_hash_from_etag(e_tag: &str) -> Option<String> {
+    let raw = e_tag.trim();
+    let raw = raw.strip_prefix("W/").unwrap_or(raw);
+    let raw = raw.trim_matches('"');
+    let raw = raw.strip_prefix("sha256:").unwrap_or(raw);
+    crate::content_hash::normalize(raw)
 }
 
 #[async_trait::async_trait]
@@ -496,11 +485,24 @@ impl Origin for OriginHTTP {
     }
 
     async fn list(&self, id: &ObjectId) -> VaultResult<Vec<Object>> {
-        self.get_json(&self.list_url, id).await
+        let url = self.url(&self.list_url, id);
+        let response = self.execute(self.client.get(&url), &url).await?;
+        let mut objects: Vec<Object> = response.json().await?;
+        for object in &mut objects {
+            // The list response's own ETag/header is not per object; only the JSON metadata
+            // carried by each entry is trusted for its content hash.
+            apply_content_hash(object, None);
+        }
+        Ok(objects)
     }
 
     async fn get(&self, id: &ObjectId) -> VaultResult<Object> {
-        self.get_json(&self.get_url, id).await
+        let url = self.url(&self.get_url, id);
+        let response = self.execute(self.client.get(&url), &url).await?;
+        let headers = response.headers().clone();
+        let mut object: Object = response.json().await?;
+        apply_content_hash(&mut object, Some(&headers));
+        Ok(object)
     }
 
     async fn put(&self, object: &mut Object, destination: &ObjectId) -> VaultResult<Object> {
@@ -526,6 +528,13 @@ impl Origin for OriginHTTP {
                 modified.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
             );
         }
+        if let Some(hash) = object
+            .get_meta()
+            .and_then(|meta| meta.content_hash)
+            .and_then(|hash| crate::content_hash::normalize(&hash))
+        {
+            request = request.header(crate::CONTENT_HASH_HEADER, hash);
+        }
         self.execute(request, &url).await?;
         Ok(())
     }
@@ -547,7 +556,10 @@ impl Origin for OriginHTTP {
         let response = self
             .execute(self.client.post(&url).json(&body), &url)
             .await?;
-        Ok(response.json().await?)
+        let headers = response.headers().clone();
+        let mut object: Object = response.json().await?;
+        apply_content_hash(&mut object, Some(&headers));
+        Ok(object)
     }
 
     async fn delete(&self, id: &ObjectId) -> VaultResult<()> {

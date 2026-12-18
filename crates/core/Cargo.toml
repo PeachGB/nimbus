@@ -13,7 +13,6 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 
 [dependencies]
 nimbus-vault = { version = "0.3.0", path = "../vault/" }
@@ -23,8 +22,15 @@ futures.workspace = true
 serde.workspace = true
 toml.workspace = true
 dirs.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 async-trait.workspace = true
 tokio.workspace = true
-tempfile.workspace = true

@@ -1,7 +1,11 @@
 use super::*;
 use crate::{
     object::ObjectId,
-    origin::{Origin, http::OriginHTTP},
+    origin::{
+        Origin,
+        http::OriginHTTP,
+        s3::{OriginS3, S3Options, test_env},
+    },
 };
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use rustls::{
@@ -407,4 +411,56 @@ fn pins_accept_colons_and_either_case() {
         parse_pin(&lower).unwrap(),
         parse_pin(&upper_colons).unwrap()
     );
+}
+
+#[tokio::test]
+async fn s3_uses_the_same_pinned_tls_trust_as_the_http_origin() {
+    let mut env = test_env::lock_and_clear();
+    env.set(&[
+        ("AWS_ACCESS_KEY_ID", "KEY"),
+        ("AWS_SECRET_ACCESS_KEY", "SECRET"),
+    ]);
+    let (cert, key) = self_signed(&["127.0.0.1"]);
+    let base = serve_cert(cert.clone(), &key, &rustls::version::TLS13).await;
+    let origin = OriginS3::open(
+        S3Options::new("bucket")
+            .with_region("us-east-1")
+            .with_endpoint(base)
+            .with_tls(HttpTls {
+                ca_file: None,
+                pin_sha256: Some(pin_of(&cert)),
+            }),
+    )
+    .unwrap();
+    // The shared test server answers `[]`, not S3 XML: reaching the server proves TLS trust
+    // worked, and the list failure is a protocol parse error rather than a certificate error.
+    let error = origin.list(&ObjectId::from("")).await.unwrap_err();
+    let chain = error_chain(&error);
+    assert!(chain.contains("Got invalid list response"), "{chain}");
+    assert!(!chain.contains("doesn't match pin_sha256"), "{chain}");
+}
+
+#[tokio::test]
+async fn s3_rejects_a_wrong_pinned_certificate() {
+    let mut env = test_env::lock_and_clear();
+    env.set(&[
+        ("AWS_ACCESS_KEY_ID", "KEY"),
+        ("AWS_SECRET_ACCESS_KEY", "SECRET"),
+    ]);
+    let (cert, key) = self_signed(&["127.0.0.1"]);
+    let (other, _) = self_signed(&["127.0.0.1"]);
+    let base = serve_cert(cert, &key, &rustls::version::TLS13).await;
+    let origin = OriginS3::open(
+        S3Options::new("bucket")
+            .with_region("us-east-1")
+            .with_endpoint(base)
+            .with_tls(HttpTls {
+                ca_file: None,
+                pin_sha256: Some(pin_of(&other)),
+            }),
+    )
+    .unwrap();
+    let error = origin.list(&ObjectId::from("")).await.unwrap_err();
+    let chain = error_chain(&error);
+    assert!(chain.contains("doesn't match pin_sha256"), "{chain}");
 }

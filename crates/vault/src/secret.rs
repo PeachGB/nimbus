@@ -35,10 +35,9 @@ impl Secret {
         &self.0
     }
 
-    /// Whether `presented` is this secret, compared in constant time so the response time
-    /// doesn't reveal how many leading bytes matched. Use this, never `expose() ==`, to check a
-    /// credential. The length still shows in the timing, as with any comparison of this kind;
-    /// only where the first difference lies is hidden.
+    /// Whether `presented` is this secret. Equal-length values are compared in constant time
+    /// with respect to their contents. Length is not hidden: different lengths return early.
+    /// Use this, never `expose() ==`, to check a credential.
     pub fn matches(&self, presented: &[u8]) -> bool {
         constant_time_eq(self.0.as_bytes(), presented)
     }

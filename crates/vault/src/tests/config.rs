@@ -118,8 +118,9 @@ fn build_constructs_http_origin_with_default_base_url() {
 
 #[test]
 fn build_constructs_http_origin_with_auth() {
+    let _env = crate::test_env::lock();
     let name = "NIMBUS_TEST_CONFIG_TOKEN";
-    // The environment is process-wide, so this uses a name no other test touches.
+    // The environment is process-wide; the crate-wide lock keeps env-mutating tests apart.
     unsafe { std::env::set_var(name, "s3cr3t") };
     let (_dir, path) = write_config(
         r#"
@@ -263,7 +264,7 @@ fn build_constructs_vault_origin_wrapping_another_vault() {
 
             [origin_config]
             type = "fs"
-            root = "{}"
+            root = '{}'
             "#,
             fs_root.display()
         ),
@@ -276,7 +277,7 @@ fn build_constructs_vault_origin_wrapping_another_vault() {
 
         [origin_config]
         type = "vault"
-        path = "{}"
+        path = '{}'
         "#,
         inner_config_path.display()
     ));
@@ -296,7 +297,7 @@ fn build_propagates_error_when_inner_vault_config_is_missing() {
 
         [origin_config]
         type = "vault"
-        path = "{}"
+        path = '{}'
         "#,
         missing_inner_path.display()
     ));
@@ -587,14 +588,61 @@ fn the_tls_table_round_trips_and_is_omitted_when_unset() {
 
 // --- relative paths resolve against the config file's directory ---
 
-/// `path` (absolute) spelled relative to the current directory: one `..` per component of the
-/// cwd, back up to `/`, then `path` itself.
-fn relative_from_cwd(path: &Path) -> PathBuf {
+/// `path` (absolute) spelled relative to `from`, without touching the filesystem. `None` when
+/// the two roots differ (on Windows, different drives), where no relative path can name it.
+fn relative_between(from: &Path, to: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let from: Vec<Component<'_>> = from.components().collect();
+    let to: Vec<Component<'_>> = to.components().collect();
+    let root_len = |parts: &[Component<'_>]| {
+        parts
+            .iter()
+            .take_while(|component| !matches!(component, Component::Normal(_)))
+            .count()
+    };
+    let (from_root, to_root) = (root_len(&from), root_len(&to));
+    if from[..from_root] != to[..to_root] {
+        return None;
+    }
+    let mut common = from_root;
+    while common < from.len() && common < to.len() && from[common] == to[common] {
+        common += 1;
+    }
+    let mut relative = PathBuf::new();
+    for component in &from[common..] {
+        match component {
+            Component::Normal(_) | Component::ParentDir => relative.push(".."),
+            _ => return None,
+        }
+    }
+    for component in &to[common..] {
+        relative.push(component.as_os_str());
+    }
+    Some(relative)
+}
+
+/// `path` (absolute) spelled relative to the current directory, the way a session written
+/// before registration canonicalized paths could hold it, without changing the cwd.
+fn relative_from_cwd(path: &Path) -> Option<PathBuf> {
+    relative_between(&std::env::current_dir().unwrap(), path)
+}
+
+/// A scratch directory that can be named relative to the current directory on every platform:
+/// the system temp directory when it shares a root with the cwd, otherwise a directory under
+/// the cwd itself (Windows cannot spell a path on another drive relatively).
+fn relative_scratch_dir() -> tempfile::TempDir {
     let cwd = std::env::current_dir().unwrap();
-    let ups = cwd.components().count() - 1;
-    let mut relative: PathBuf = std::iter::repeat_n("..", ups).collect();
-    relative.push(path.strip_prefix("/").unwrap());
-    relative
+    let system = tempdir().unwrap();
+    if relative_between(&cwd, system.path()).is_some() {
+        system
+    } else {
+        drop(system);
+        tempfile::Builder::new()
+            .prefix(".nimbus-test-")
+            .tempdir_in(cwd)
+            .unwrap()
+    }
 }
 
 /// Writes `dir/vault.toml` as an fs vault named `name` with `root = "<root>"`, and a file in
@@ -629,11 +677,13 @@ async fn a_config_loaded_from_another_cwd_builds_the_same() {
     // same file is opened by its absolute path and by a path relative to the test's cwd (the
     // crate directory, which has no `data/`); a root resolved against the cwd would find
     // nothing either way.
-    let dir = tempdir().unwrap();
+    let dir = relative_scratch_dir();
     let config = write_fs_vault(dir.path(), "v", "data");
+    let relative =
+        relative_from_cwd(&config).expect("the scratch directory is reachable relatively");
 
-    let (_, _, by_absolute) = VaultConfig::build(config.clone()).unwrap();
-    let (_, _, by_relative) = VaultConfig::build(relative_from_cwd(&config)).unwrap();
+    let (_, _, by_absolute) = VaultConfig::build(config).unwrap();
+    let (_, _, by_relative) = VaultConfig::build(relative).unwrap();
 
     assert_eq!(names_listed(by_absolute.as_ref()).await, vec!["hello.txt"]);
     assert_eq!(names_listed(by_relative.as_ref()).await, vec!["hello.txt"]);
@@ -923,6 +973,233 @@ fn a_malformed_token_line_is_never_echoed_by_the_loader() {
     }
 }
 
+// --- s3 ---
+
+#[test]
+fn s3_origin_config_parses_all_fields_and_omits_unset_options() {
+    let parsed: OriginConfig = toml::from_str(
+        r#"
+        type = "s3"
+        bucket = "my-bucket"
+        region = "eu-west-1"
+        endpoint = "https://s3.example.com"
+        prefix = "backups/nimbus"
+        profile = "work"
+
+        [tls]
+        pin_sha256 = "abababababababababababababababababababababababababababababababab"
+        "#,
+    )
+    .unwrap();
+    match parsed {
+        OriginConfig::S3 {
+            bucket,
+            region,
+            endpoint,
+            prefix,
+            profile,
+            tls,
+        } => {
+            assert_eq!(bucket, "my-bucket");
+            assert_eq!(region.as_deref(), Some("eu-west-1"));
+            assert_eq!(endpoint.as_deref(), Some("https://s3.example.com"));
+            assert_eq!(prefix.as_deref(), Some("backups/nimbus"));
+            assert_eq!(profile.as_deref(), Some("work"));
+            assert_eq!(tls.and_then(|tls| tls.pin_sha256), Some("ab".repeat(32)));
+        }
+        _ => panic!("expected an s3 config"),
+    }
+
+    let minimal = OriginConfig::S3 {
+        bucket: "bucket".to_string(),
+        region: None,
+        endpoint: None,
+        prefix: None,
+        profile: None,
+        tls: None,
+    };
+    let written = toml::to_string_pretty(&minimal).unwrap();
+    assert!(written.contains("type = \"s3\""), "{written}");
+    assert!(written.contains("bucket = \"bucket\""), "{written}");
+    for omitted in ["region", "endpoint", "prefix", "profile", "tls"] {
+        assert!(
+            !written.contains(omitted),
+            "{omitted} leaked into {written}"
+        );
+    }
+}
+
+#[test]
+fn build_constructs_s3_origin() {
+    let _env = crate::origin::s3::test_env::lock_and_clear();
+    let (_dir, path) = write_config(
+        r#"
+        name = "s3-vault"
+
+        [origin_config]
+        type = "s3"
+        bucket = "my-bucket"
+        region = "eu-west-1"
+        endpoint = "https://s3.example.com"
+        prefix = "backups/nimbus"
+
+        [origin_config.tls]
+        pin_sha256 = "abababababababababababababababababababababababababababababababab"
+        "#,
+    );
+    let (name, root_id, _origin) = VaultConfig::build(path).unwrap();
+    assert_eq!(name, "s3-vault");
+    assert_eq!(root_id.as_str(), "/");
+}
+
+#[test]
+fn an_explicit_s3_profile_that_is_missing_fails_when_the_vault_opens() {
+    let _env = crate::origin::s3::test_env::lock_and_clear();
+    let (_dir, path) = write_config(
+        r#"
+        name = "s3-vault"
+        [origin_config]
+        type = "s3"
+        bucket = "my-bucket"
+        profile = "nimbus-test-profile-that-does-not-exist"
+        "#,
+    );
+    let error = match VaultConfig::build(path) {
+        Ok(_) => panic!("a missing explicit profile should fail"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("nimbus-test-profile-that-does-not-exist"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_invalid_s3_prefix_fails_when_the_vault_opens() {
+    let _env = crate::origin::s3::test_env::lock_and_clear();
+    for prefix in ["", "/", "../escape", "a//b"] {
+        let (_dir, path) = write_config(&format!(
+            "name = \"s3-vault\"\n[origin_config]\ntype = \"s3\"\nbucket = \"b\"\nprefix = \"{prefix}\"\n"
+        ));
+        let error = match VaultConfig::build(path) {
+            Ok(_) => panic!("prefix {prefix:?} should be refused"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("s3:"), "{prefix:?}: {error}");
+    }
+}
+
+#[test]
+fn malformed_s3_endpoint_bucket_region_and_profile_fail_in_config_build() {
+    let _env = crate::origin::s3::test_env::lock_and_clear();
+    let invalid = [
+        OriginConfig::S3 {
+            bucket: "my-bucket".to_string(),
+            region: None,
+            endpoint: Some("http://[bad".to_string()),
+            prefix: None,
+            profile: None,
+            tls: None,
+        },
+        OriginConfig::S3 {
+            bucket: "bad bucket".to_string(),
+            region: None,
+            endpoint: None,
+            prefix: None,
+            profile: None,
+            tls: None,
+        },
+        OriginConfig::S3 {
+            bucket: "my-bucket".to_string(),
+            region: Some("...".to_string()),
+            endpoint: None,
+            prefix: None,
+            profile: None,
+            tls: None,
+        },
+        OriginConfig::S3 {
+            bucket: "my-bucket".to_string(),
+            region: Some("bad region".to_string()),
+            endpoint: None,
+            prefix: None,
+            profile: None,
+            tls: None,
+        },
+        OriginConfig::S3 {
+            bucket: "my-bucket".to_string(),
+            region: None,
+            endpoint: None,
+            prefix: None,
+            profile: Some(" bad ".to_string()),
+            tls: None,
+        },
+        OriginConfig::S3 {
+            bucket: "my-bucket".to_string(),
+            region: None,
+            endpoint: Some("http://user:pass@example.com".to_string()),
+            prefix: None,
+            profile: None,
+            tls: None,
+        },
+    ];
+    for config in invalid {
+        let error = match config.build() {
+            Ok(_) => panic!("malformed config should fail at open"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("s3: "), "{error}");
+    }
+}
+
+#[test]
+fn s3_relative_to_resolves_the_tls_ca_file() {
+    let config = OriginConfig::S3 {
+        bucket: "bucket".to_string(),
+        region: None,
+        endpoint: Some("https://s3.example.com".to_string()),
+        prefix: Some("data".to_string()),
+        profile: None,
+        tls: Some(HttpTls {
+            ca_file: Some("ca.pem".into()),
+            pin_sha256: None,
+        }),
+    };
+    match config.relative_to(Path::new("/etc/nimbus")).unwrap() {
+        OriginConfig::S3 { tls, prefix, .. } => {
+            assert_eq!(prefix.as_deref(), Some("data"));
+            assert_eq!(
+                tls.unwrap().ca_file,
+                Some(PathBuf::from("/etc/nimbus/ca.pem"))
+            );
+        }
+        _ => panic!("expected an s3 config"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_an_s3_config_does_not_make_it_private_because_it_holds_no_secret() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s3.toml");
+    VaultConfig::new(
+        "s3".to_string(),
+        ObjectId::default(),
+        OriginConfig::S3 {
+            bucket: "bucket".to_string(),
+            region: Some("us-east-1".to_string()),
+            endpoint: None,
+            prefix: Some("data".to_string()),
+            profile: Some("work".to_string()),
+            tls: None,
+        },
+    )
+    .save(&path)
+    .unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_ne!(mode, 0o600);
+}
+
 // --- crypt ---
 
 /// Writes a fresh key's text form to `dir/name` with `mode`, returning the text.
@@ -990,6 +1267,7 @@ async fn a_crypt_config_builds_with_paths_relative_to_it() {
 
 #[test]
 fn a_crypt_key_can_come_from_the_environment() {
+    let _env = crate::test_env::lock();
     let dir = tempfile::tempdir().unwrap();
     let text = crate::crypt::CryptKey::generate()
         .unwrap()
@@ -1208,4 +1486,26 @@ fn vault_configs_pointing_at_each_other_are_refused_not_followed_forever() {
         Err(error) => error.to_string(),
     };
     assert!(error.contains("nested more than"), "{error}");
+}
+
+#[test]
+fn saving_a_new_config_never_replaces_an_existing_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.toml");
+    std::fs::write(&path, "original config").unwrap();
+    let config = VaultConfig::new(
+        "example".to_owned(),
+        ObjectId::default(),
+        OriginConfig::Fs {
+            root: dir.path().to_path_buf(),
+        },
+    );
+
+    let error = config.save_new(&path).unwrap_err();
+    assert!(matches!(
+        error,
+        VaultError::Io(error) if error.kind() == std::io::ErrorKind::AlreadyExists
+    ));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "original config");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }

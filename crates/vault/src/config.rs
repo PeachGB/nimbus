@@ -19,6 +19,7 @@ use crate::{
         crypt::OriginCrypt,
         fs::OriginFileSystem,
         http::{HttpAuth, HttpTls, OriginHTTP},
+        s3::{OriginS3, S3Options},
         vault::OriginVault,
     },
     vault::Vault,
@@ -70,7 +71,7 @@ impl VaultConfig {
     /// fs::write(
     ///     &config_path,
     ///     format!(
-    ///         "name = \"my-vault\"\n\n[origin_config]\ntype = \"fs\"\nroot = \"{}\"\n",
+    ///         "name = \"my-vault\"\n\n[origin_config]\ntype = \"fs\"\nroot = '{}'\n",
     ///         data_dir.display(),
     ///     ),
     /// )?;
@@ -133,6 +134,14 @@ impl VaultConfig {
         Ok(())
     }
 
+    /// Saves a new config without replacing an existing file, even if another creator
+    /// writes it after the caller checks the path.
+    pub fn save_new(&self, path: &Path) -> VaultResult<()> {
+        let toml = toml::to_string_pretty(self)?;
+        fsutil::atomic_create(path, toml.as_bytes(), self.file_mode())?;
+        Ok(())
+    }
+
     /// `Some(0o600)` when the config holds a credential in plain text (an HTTP `token`), so
     /// other users on the machine can't read it. `None` keeps the default permissions.
     fn file_mode(&self) -> Option<u32> {
@@ -171,8 +180,8 @@ impl VaultConfig {
 mod tests;
 
 /// The on-disk (TOML) shape of an [`crate::origin::Origin`], tagged by `type` (`"fs"`,
-/// `"command"`, `"http"`, or `"vault"`). Deserialized from the `[origin_config]` table of a
-/// `VaultConfig`, or standalone via [`OriginConfig::from_file`].
+/// `"command"`, `"http"`, `"s3"`, `"vault"`, or `"crypt"`). Deserialized from the
+/// `[origin_config]` table of a `VaultConfig`, or standalone via [`OriginConfig::from_file`].
 ///
 /// # Examples
 ///
@@ -222,6 +231,21 @@ mod tests;
 /// ```toml
 /// type = "vault"
 /// path = "inner.toml"
+/// ```
+///
+/// An S3-compatible bucket (AWS S3, Cloudflare R2, Backblaze B2, MinIO), optionally scoped to a
+/// key prefix and using the same `[tls]` table as `http`:
+///
+/// ```toml
+/// type = "s3"
+/// bucket = "my-bucket"
+/// region = "eu-west-1"
+/// prefix = "backups/nimbus"
+/// endpoint = "https://s3.eu-west-1.amazonaws.com"
+/// profile = "work"
+///
+/// [tls]
+/// ca_file = "ca.pem"
 /// ```
 ///
 /// Marked `#[non_exhaustive]`: new origin types are added over time, so a `match` outside this
@@ -295,6 +319,34 @@ pub enum OriginConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tls: Option<HttpTls>,
     },
+    /// Builds an [`crate::origin::s3::OriginS3`]: an origin backed by an S3-compatible object
+    /// store (AWS S3, Cloudflare R2, Backblaze B2, MinIO). See `OriginS3`'s module docs for the
+    /// `.nimbus-dir` directory marker, metadata mapping, streaming uploads and rename limits.
+    S3 {
+        /// Bucket name; required and non-empty.
+        bucket: String,
+        /// Region. Omitted means `AWS_REGION`/`AWS_DEFAULT_REGION`, then the profile's
+        /// `region`, then `us-east-1`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+        /// Custom endpoint for an S3-compatible provider. Omitted uses AWS's endpoint for the
+        /// region. An explicit `http://` endpoint sends data and credentials unencrypted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+        /// Optional key prefix scoping every stored key to one subtree of the bucket.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
+        /// Shared AWS profile name; omitted uses `AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, then
+        /// `default`. An explicitly named profile that is missing or unreadable is an error
+        /// when the vault opens.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        /// How to trust an https endpoint no public CA vouches for (`[origin_config.tls]`),
+        /// the same table as `http`; refuses plain `http://` endpoints. Last, because it
+        /// serializes as a TOML table.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls: Option<HttpTls>,
+    },
     /// Builds an [`crate::origin::vault::OriginVault`]: an origin backed by another `Vault`,
     /// opened from its own config file.
     Vault {
@@ -349,9 +401,9 @@ impl OriginConfig {
     /// Resolves this config's relative paths against `dir` (normally [`fsutil::config_dir`] of
     /// the file it came from). Absolute paths are untouched. Per variant: the `fs` root, the
     /// `vault` path (whose own config then resolves against *its* directory), the `http`
-    /// `token_file` and `ca_file`, and for `command` the `{config_dir}` placeholder, the one
-    /// placeholder also expanded inside `extras` values. A user extra named `config_dir` is
-    /// refused.
+    /// `token_file` and `ca_file`, the `s3` `ca_file`, and for `command` the `{config_dir}`
+    /// placeholder, the one placeholder also expanded inside `extras` values. A user extra named
+    /// `config_dir` is refused.
     ///
     /// Called on the parsed value right before it is built; the config that would be saved is
     /// never changed, so saving can't rewrite a path.
@@ -408,6 +460,21 @@ impl OriginConfig {
                 send_url,
                 delete_url,
                 rename_url,
+            },
+            OriginConfig::S3 {
+                bucket,
+                region,
+                endpoint,
+                prefix,
+                profile,
+                tls,
+            } => OriginConfig::S3 {
+                bucket,
+                region,
+                endpoint,
+                prefix,
+                profile,
+                tls: tls.map(|tls| tls.relative_to(dir)),
             },
             OriginConfig::Command {
                 extras,
@@ -513,6 +580,22 @@ impl OriginConfig {
                     None => origin,
                 }))
             }
+            OriginConfig::S3 {
+                bucket,
+                region,
+                endpoint,
+                prefix,
+                profile,
+                tls,
+            } => {
+                let mut options = S3Options::new(bucket);
+                options.region = region;
+                options.endpoint = endpoint;
+                options.prefix = prefix;
+                options.profile = profile;
+                options.tls = tls;
+                Ok(Box::new(OriginS3::open(options)?))
+            }
             OriginConfig::Vault { path } => {
                 let vault = Vault::open_nested(&path, depth + 1)?;
                 advisories.extend(vault.advisories().iter().cloned());
@@ -585,8 +668,10 @@ fn with_config_dir(
 
 impl OriginConfig {
     /// Whether this config, or one nested in it, holds a credential in plain text (an inline
-    /// HTTP `token`), so a file containing it is written `0600`. A crypt origin never holds its
-    /// key inline, but its inner origin might hold a token.
+    /// HTTP `token`), so a file containing it is written `0600`. An `s3` origin never holds a
+    /// secret inline (credentials come from the environment or shared profile files), so it is
+    /// false; a crypt origin never holds its key inline, but its inner origin might hold a
+    /// token.
     fn holds_secret(&self) -> bool {
         match self {
             OriginConfig::Http {

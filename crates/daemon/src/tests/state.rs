@@ -7,7 +7,7 @@ fn write_vault_config(dir: &Path, file_stem: &str, name: &str) -> std::path::Pat
     std::fs::write(
         &path,
         format!(
-            "name = \"{name}\"\n\n[origin_config]\ntype = \"fs\"\nroot = \"{}\"\n",
+            "name = \"{name}\"\n\n[origin_config]\ntype = \"fs\"\nroot = '{}'\n",
             root.display()
         ),
     )
@@ -98,11 +98,15 @@ fn load_fails_naming_a_missing_token_file() {
         bind: "127.0.0.1:8080".parse().unwrap(),
         read_only: false,
         auth: crate::auth::AuthConfig::Bearer {
+            name: None,
             token: None,
             token_file: Some(dir.path().join("missing-token")),
+            token_env: None,
         },
         tls: None,
         allow_insecure_http: false,
+        access: None,
+        jobs: Vec::new(),
     };
 
     let error = match AppState::load(&config) {
@@ -208,7 +212,7 @@ fn serving_a_vault_that_wraps_a_crypt_vault_warns_too() {
     std::fs::write(
         vaults.join("wrapper.toml"),
         format!(
-            "name = \"wrapper\"\n\n[origin_config]\ntype = \"vault\"\npath = \"{}\"\n",
+            "name = \"wrapper\"\n\n[origin_config]\ntype = \"vault\"\npath = '{}'\n",
             hidden.join("secret.toml").display()
         ),
     )
@@ -219,4 +223,177 @@ fn serving_a_vault_that_wraps_a_crypt_vault_warns_too() {
 
     assert!(loaded.contains_key("wrapper"));
     assert!(logs.contains("encrypted at rest"), "{logs}");
+}
+
+// --- per-identity access ---
+
+fn users_auth(names: &[&str]) -> crate::auth::Auth {
+    crate::auth::Auth::Named {
+        users: names
+            .iter()
+            .map(|name| crate::auth::NamedToken {
+                name: (*name).to_string(),
+                token: format!("{name}-secret").into(),
+            })
+            .collect(),
+    }
+}
+
+fn access(grants: &[(&str, &[&str])]) -> crate::config::AccessConfig {
+    crate::config::AccessConfig(
+        grants
+            .iter()
+            .map(|(identity, vaults)| {
+                (
+                    (*identity).to_string(),
+                    vaults.iter().map(|vault| (*vault).to_string()).collect(),
+                )
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn an_access_list_naming_an_unknown_vault_stops_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    write_vault_config(dir.path(), "photos", "photos");
+    let config = Config {
+        vaults_path: dir.path().to_path_buf(),
+        bind: "127.0.0.1:8080".parse().unwrap(),
+        read_only: false,
+        auth: crate::auth::AuthConfig::Users {
+            users: vec![crate::auth::UserTokenConfig {
+                name: "alice".to_string(),
+                token: Some("alice-secret".into()),
+                token_file: None,
+                token_env: None,
+            }],
+        },
+        tls: None,
+        allow_insecure_http: false,
+        access: Some(access(&[("alice", &["ghost"])])),
+        jobs: Vec::new(),
+    };
+
+    let error = match AppState::load(&config) {
+        Ok(_) => panic!("an unknown vault in [access] must stop startup"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(error.contains("alice"), "{error}");
+    assert!(error.contains("ghost"), "{error}");
+    assert!(error.contains("photos"), "{error}");
+}
+
+#[test]
+fn an_access_list_limits_index_and_lookups_but_not_the_scheduler_handle() {
+    let photos = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    let state = AppState::from_parts_with_access(
+        HashMap::from([
+            (
+                "photos".to_string(),
+                fs_vault("photos", photos.path().to_path_buf()),
+            ),
+            (
+                "shared".to_string(),
+                fs_vault("shared", shared.path().to_path_buf()),
+            ),
+        ]),
+        false,
+        users_auth(&["alice", "bob"]),
+        Some(access(&[("alice", &["photos"])])),
+    )
+    .unwrap();
+
+    assert_eq!(state.vault_names(), ["photos", "shared"]);
+    assert_eq!(state.vault_names_for("alice"), ["photos"]);
+    assert!(state.vault_for("alice", "photos").is_ok());
+    assert!(matches!(
+        state.vault_for("alice", "shared"),
+        Err(ApiError::ForbiddenVault(name)) if name == "shared"
+    ));
+    // An identity absent from [access] sees none of them.
+    assert!(state.vault_names_for("bob").is_empty());
+    assert!(matches!(
+        state.vault_for("bob", "photos"),
+        Err(ApiError::ForbiddenVault(_))
+    ));
+    // Scheduled jobs are operator config and keep the unrestricted handle.
+    assert!(state.shared_vault("shared").is_some());
+}
+
+#[test]
+fn without_an_access_list_every_identity_sees_every_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::from_parts_with_access(
+        HashMap::from([(
+            "photos".to_string(),
+            fs_vault("photos", dir.path().to_path_buf()),
+        )]),
+        false,
+        users_auth(&["alice"]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(state.vault_names_for("alice"), ["photos"]);
+    assert!(state.vault_for("alice", "photos").is_ok());
+    assert!(matches!(
+        state.vault_for("alice", "missing"),
+        Err(ApiError::UnknownVault(_))
+    ));
+}
+
+#[test]
+fn access_identities_must_match_case_exactly_and_not_collide() {
+    let dir = tempfile::tempdir().unwrap();
+    let vaults = || {
+        HashMap::from([(
+            "photos".to_string(),
+            fs_vault("photos", dir.path().to_path_buf()),
+        )])
+    };
+
+    // A grant key differing from the configured identity only in case is refused.
+    let error = AppState::from_parts_with_access(
+        vaults(),
+        false,
+        users_auth(&["Alice"]),
+        Some(access(&[("alice", &["photos"])])),
+    )
+    .err()
+    .expect("a case-differing access key must be refused");
+    let message = format!("{error:#}");
+    assert!(message.contains("differs only in case"), "{message}");
+    assert!(message.contains("case-sensitively"), "{message}");
+
+    // Two grant keys differing only in case are refused.
+    let error = AppState::from_parts_with_access(
+        vaults(),
+        false,
+        users_auth(&["Alice"]),
+        Some(access(&[("Alice", &["photos"]), ("alice", &["photos"])])),
+    )
+    .err()
+    .expect("case-colliding access keys must be refused");
+    let message = format!("{error:#}");
+    assert!(message.contains("differ only in case"), "{message}");
+
+    // The exact configured spelling works.
+    let state = AppState::from_parts_with_access(
+        vaults(),
+        false,
+        users_auth(&["Alice"]),
+        Some(access(&[("Alice", &["photos"])])),
+    )
+    .unwrap();
+    assert_eq!(state.vault_names_for("Alice"), ["photos"]);
+}
+
+fn fs_vault(name: &str, root: std::path::PathBuf) -> Vault {
+    Vault::from_parts(
+        name.to_string(),
+        Arc::new(nimbus_vault::origin::fs::OriginFileSystem::new(root)),
+        nimbus_vault::object::ObjectId::from(""),
+    )
+    .unwrap()
 }

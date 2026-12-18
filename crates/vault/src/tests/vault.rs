@@ -4,7 +4,11 @@ use crate::object::Metadata;
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream;
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use tokio::sync::Notify;
 
 struct MockOrigin {
     get_calls: Mutex<Vec<ObjectId>>,
@@ -486,7 +490,7 @@ fn new_builds_vault_from_config_file() {
 
             [origin_config]
             type = "fs"
-            root = "{}"
+            root = '{}'
             "#,
             root.display()
         ),
@@ -512,7 +516,7 @@ fn new_honors_explicit_root_id_from_config_file() {
 
             [origin_config]
             type = "fs"
-            root = "{}"
+            root = '{}'
             "#,
             root.display()
         ),
@@ -786,6 +790,272 @@ async fn delete_evicts_descendants_from_the_cache() {
     assert!(vault.get("docs2").await.is_ok());
 }
 
+/// An origin whose next `get` or `list` captures its old answer and blocks before returning it,
+/// letting a test interleave a writer that invalidates the cache.
+struct BlockingReadOrigin {
+    object: Mutex<Object>,
+    children: Mutex<Vec<Object>>,
+    block_get: AtomicBool,
+    block_list: AtomicBool,
+    entered: Notify,
+    release: Notify,
+    get_calls: AtomicUsize,
+}
+
+impl BlockingReadOrigin {
+    fn new(object: Object) -> Self {
+        BlockingReadOrigin {
+            object: Mutex::new(object),
+            children: Mutex::new(Vec::new()),
+            block_get: AtomicBool::new(false),
+            block_list: AtomicBool::new(false),
+            entered: Notify::new(),
+            release: Notify::new(),
+            get_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Origin for BlockingReadOrigin {
+    async fn fetch(&self, _id: &ObjectId) -> VaultResult<ByteStream> {
+        Ok(Box::pin(stream::once(async {
+            Ok(Bytes::from_static(b"payload"))
+        })))
+    }
+    async fn list(&self, _id: &ObjectId) -> VaultResult<Vec<Object>> {
+        let captured = self.children.lock().unwrap().clone();
+        if self.block_list.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(captured)
+    }
+    async fn get(&self, _id: &ObjectId) -> VaultResult<Object> {
+        self.get_calls.fetch_add(1, Ordering::SeqCst);
+        let captured = self.object.lock().unwrap().clone();
+        if self.block_get.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(captured)
+    }
+    async fn put(&self, object: &mut Object, _destination: &ObjectId) -> VaultResult<Object> {
+        Ok(object.clone())
+    }
+    async fn send(&self, _object: &Object, _payload: ByteStream) -> VaultResult<()> {
+        Ok(())
+    }
+    async fn delete(&self, _id: &ObjectId) -> VaultResult<()> {
+        Ok(())
+    }
+}
+
+fn leaf_with_size(id: &str, size: u64) -> Object {
+    let mut meta = Metadata::new();
+    meta.set_size(size);
+    Object::Leaf {
+        name: id.rsplit('/').next().unwrap_or(id).to_string(),
+        id: ObjectId::from(id),
+        meta,
+    }
+}
+
+#[tokio::test]
+async fn a_pending_fresh_read_cannot_reinstall_stale_metadata_after_send_evicts_it() {
+    let old = leaf_with_size("a.txt", 1);
+    let origin = Arc::new(BlockingReadOrigin::new(old));
+    origin.block_get.store(true, Ordering::SeqCst);
+    let vault = Arc::new(Vault::from_origin(
+        "v".into(),
+        ObjectId::from(""),
+        origin.clone(),
+    ));
+    let reader_vault = vault.clone();
+    let reader = tokio::spawn(async move { reader_vault.get_fresh("a.txt").await });
+    origin.entered.notified().await;
+
+    let fresh = leaf_with_size("a.txt", 2);
+    *origin.object.lock().unwrap() = fresh.clone();
+    vault
+        .send(
+            &fresh,
+            Box::pin(stream::once(async { Ok(Bytes::from_static(b"xx")) })),
+        )
+        .await
+        .unwrap();
+    origin.release.notify_one();
+    let read = reader.await.unwrap().unwrap();
+    assert_eq!(read.get_meta().unwrap().size, Some(1));
+
+    let after = vault.get("a.txt").await.unwrap();
+    assert_eq!(
+        after.get_meta().unwrap().size,
+        Some(2),
+        "the pending read must not reinstall the old metadata after send evicted it"
+    );
+}
+
+#[tokio::test]
+async fn a_pending_list_cannot_reinstall_stale_children_after_a_write_evicts_them() {
+    let old = leaf_with_size("dir/a.txt", 1);
+    let origin = Arc::new(BlockingReadOrigin::new(old.clone()));
+    *origin.children.lock().unwrap() = vec![old];
+    origin.block_list.store(true, Ordering::SeqCst);
+    let vault = Arc::new(Vault::from_origin(
+        "v".into(),
+        ObjectId::from(""),
+        origin.clone(),
+    ));
+    let reader_vault = vault.clone();
+    let reader = tokio::spawn(async move { reader_vault.list("dir").await });
+    origin.entered.notified().await;
+
+    let fresh = leaf_with_size("dir/a.txt", 2);
+    *origin.object.lock().unwrap() = fresh.clone();
+    *origin.children.lock().unwrap() = vec![fresh.clone()];
+    vault
+        .send(
+            &fresh,
+            Box::pin(stream::once(async { Ok(Bytes::from_static(b"xx")) })),
+        )
+        .await
+        .unwrap();
+    origin.release.notify_one();
+    let listed = reader.await.unwrap().unwrap();
+    assert_eq!(listed[0].get_meta().unwrap().size, Some(1));
+
+    let after = vault.get("dir/a.txt").await.unwrap();
+    assert_eq!(
+        after.get_meta().unwrap().size,
+        Some(2),
+        "the pending list must not reinstall stale child metadata after the write evicted it"
+    );
+}
+
+#[tokio::test]
+async fn an_unrelated_read_install_does_not_discard_a_fresh_read() {
+    let old = leaf_with_size("a.txt", 1);
+    let origin = Arc::new(BlockingReadOrigin::new(old.clone()));
+    let vault = Arc::new(Vault::from_origin(
+        "v".into(),
+        ObjectId::from(""),
+        origin.clone(),
+    ));
+    let cached = vault.get("a.txt").await.unwrap();
+    assert_eq!(cached.get_meta().unwrap().size, Some(1));
+
+    let fresh = leaf_with_size("a.txt", 2);
+    *origin.object.lock().unwrap() = fresh.clone();
+    origin.block_get.store(true, Ordering::SeqCst);
+    let reader_vault = vault.clone();
+    let reader = tokio::spawn(async move { reader_vault.get_fresh("a.txt").await });
+    origin.entered.notified().await;
+
+    // Another read installs unrelated data while get_fresh is in flight. It must not make the
+    // fresh result look stale by bumping a global generation.
+    let listed = vault.list("unrelated").await.unwrap();
+    assert!(listed.is_empty());
+    origin.release.notify_one();
+    let read = reader.await.unwrap().unwrap();
+    assert_eq!(read.get_meta().unwrap().size, Some(2));
+
+    let after = vault.get("a.txt").await.unwrap();
+    assert_eq!(
+        after.get_meta().unwrap().size,
+        Some(2),
+        "an unrelated list must not prevent get_fresh from refreshing the cache"
+    );
+}
+
+/// Returns two scripted reads in call order, blocking each until its own release.
+struct OrderedReadOrigin {
+    object: Mutex<Object>,
+    calls: AtomicUsize,
+    first_entered: Notify,
+    second_entered: Notify,
+    first_release: Notify,
+    second_release: Notify,
+}
+
+#[async_trait::async_trait]
+impl Origin for OrderedReadOrigin {
+    async fn fetch(&self, _id: &ObjectId) -> VaultResult<ByteStream> {
+        Ok(Box::pin(stream::once(async {
+            Ok(Bytes::from_static(b"payload"))
+        })))
+    }
+    async fn list(&self, _id: &ObjectId) -> VaultResult<Vec<Object>> {
+        Ok(Vec::new())
+    }
+    async fn get(&self, _id: &ObjectId) -> VaultResult<Object> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let captured = self.object.lock().unwrap().clone();
+        match call {
+            0 => {
+                self.first_entered.notify_one();
+                self.first_release.notified().await;
+            }
+            1 => {
+                self.second_entered.notify_one();
+                self.second_release.notified().await;
+            }
+            _ => {}
+        }
+        Ok(captured)
+    }
+    async fn put(&self, object: &mut Object, _destination: &ObjectId) -> VaultResult<Object> {
+        Ok(object.clone())
+    }
+    async fn send(&self, _object: &Object, _payload: ByteStream) -> VaultResult<()> {
+        Ok(())
+    }
+    async fn delete(&self, _id: &ObjectId) -> VaultResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_older_pending_read_does_not_block_a_newer_fresh_read() {
+    let old = leaf_with_size("a.txt", 1);
+    let origin = Arc::new(OrderedReadOrigin {
+        object: Mutex::new(old),
+        calls: AtomicUsize::new(0),
+        first_entered: Notify::new(),
+        second_entered: Notify::new(),
+        first_release: Notify::new(),
+        second_release: Notify::new(),
+    });
+    let vault = Arc::new(Vault::from_origin(
+        "v".into(),
+        ObjectId::from(""),
+        origin.clone(),
+    ));
+    let first_vault = vault.clone();
+    let first = tokio::spawn(async move { first_vault.get_fresh("a.txt").await });
+    origin.first_entered.notified().await;
+
+    let fresh = leaf_with_size("a.txt", 2);
+    *origin.object.lock().unwrap() = fresh;
+    let second_vault = vault.clone();
+    let second = tokio::spawn(async move { second_vault.get_fresh("a.txt").await });
+    origin.second_entered.notified().await;
+
+    origin.first_release.notify_one();
+    let first_read = first.await.unwrap().unwrap();
+    assert_eq!(first_read.get_meta().unwrap().size, Some(1));
+    origin.second_release.notify_one();
+    let second_read = second.await.unwrap().unwrap();
+    assert_eq!(second_read.get_meta().unwrap().size, Some(2));
+
+    let after = vault.get("a.txt").await.unwrap();
+    assert_eq!(
+        after.get_meta().unwrap().size,
+        Some(2),
+        "the older pending read must not prevent the newer fresh read from installing"
+    );
+}
+
 #[tokio::test]
 async fn get_fresh_bypasses_the_cache() {
     let dir = tempfile::tempdir().unwrap();
@@ -871,6 +1141,160 @@ async fn push_twice_transfers_nothing_the_second_time() {
     let second = local.push(&root, &remote).await.unwrap();
     assert!(second.copied.is_empty(), "{second:?}");
     assert_eq!(second.unchanged, 2);
+}
+
+#[tokio::test]
+async fn push_through_an_origin_vault_repeats_without_recopying_or_conflicts() {
+    use crate::origin::vault::OriginVault;
+
+    let local_dir = tempfile::tempdir().unwrap();
+    let dest_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(local_dir.path().join("docs")).unwrap();
+    std::fs::write(local_dir.path().join("docs/a.txt"), b"nested a").unwrap();
+    std::fs::write(local_dir.path().join("b.txt"), b"root b").unwrap();
+    let local = fs_backed_vault(local_dir.path().to_path_buf());
+    let inner = Arc::new(fs_backed_vault(dest_dir.path().to_path_buf()));
+    let dest = OriginVault::new(inner.clone());
+    let root = ObjectId::from("");
+
+    let first = local.push(&root, &dest).await.unwrap();
+    assert_eq!(first.copied.len(), 3, "{first:?}"); // docs/, docs/a.txt, b.txt
+    assert!(first.conflicts.is_empty(), "{first:?}");
+
+    // Cache the destination inside the wrapped vault, as a listing through it would.
+    inner.list(&root).await.unwrap();
+    inner.list(&ObjectId::from("docs")).await.unwrap();
+
+    // Someone externally replaces one destination file with older content and an older
+    // modification time. A stale cached "Same" would skip it; the push must copy it back.
+    let stale = dest_dir.path().join("docs/a.txt");
+    std::fs::write(&stale, b"old").unwrap();
+    set_mtime(&stale, 3600);
+
+    let second = local.push(&root, &dest).await.unwrap();
+    assert_eq!(
+        second.copied,
+        vec![ObjectId::from("docs/a.txt")],
+        "{second:?}"
+    );
+    assert_eq!(second.unchanged, 1, "{second:?}"); // b.txt
+    assert!(second.conflicts.is_empty(), "{second:?}");
+    assert_eq!(std::fs::read(&stale).unwrap(), b"nested a");
+
+    // List again between runs so the third run compares against cached metadata too.
+    inner.list(&root).await.unwrap();
+    inner.list(&ObjectId::from("docs")).await.unwrap();
+
+    let third = local.push(&root, &dest).await.unwrap();
+    assert!(third.copied.is_empty(), "{third:?}");
+    assert_eq!(third.unchanged, 2, "{third:?}");
+    assert!(third.conflicts.is_empty(), "{third:?}");
+    assert_eq!(std::fs::read(&stale).unwrap(), b"nested a");
+    assert_eq!(
+        std::fs::read(dest_dir.path().join("b.txt")).unwrap(),
+        b"root b"
+    );
+}
+
+#[tokio::test]
+async fn push_through_an_origin_vault_reports_a_newer_destination_edit_and_honours_force() {
+    use crate::origin::vault::OriginVault;
+
+    let local_dir = tempfile::tempdir().unwrap();
+    let dest_dir = tempfile::tempdir().unwrap();
+    let local_path = local_dir.path().join("notes.txt");
+    std::fs::write(&local_path, b"local content").unwrap();
+    // Make the source old enough that the later destination edit is unambiguously newer.
+    set_mtime(&local_path, 7200);
+    let local = fs_backed_vault(local_dir.path().to_path_buf());
+    let inner = Arc::new(fs_backed_vault(dest_dir.path().to_path_buf()));
+    let dest = OriginVault::new(inner.clone());
+    let root = ObjectId::from("");
+
+    let first = local.push(&root, &dest).await.unwrap();
+    assert_eq!(first.copied, vec![ObjectId::from("notes.txt")]);
+    assert!(first.conflicts.is_empty(), "{first:?}");
+
+    // Cache the destination file inside the wrapped vault before editing it on disk.
+    inner.list(&root).await.unwrap();
+    let dest_path = dest_dir.path().join("notes.txt");
+    std::fs::write(&dest_path, b"newer edit at the destination").unwrap();
+
+    let report = local.push(&root, &dest).await.unwrap();
+    assert!(report.copied.is_empty(), "{report:?}");
+    assert_eq!(
+        report.conflicts,
+        vec![SyncConflict {
+            id: ObjectId::from("notes.txt"),
+            reason: "newer at the destination".to_string(),
+            can_force: true,
+        }]
+    );
+    assert_eq!(
+        std::fs::read(&dest_path).unwrap(),
+        b"newer edit at the destination"
+    );
+
+    let forced = local
+        .push_with(&root, &dest, SyncOptions { force: true })
+        .await
+        .unwrap();
+    assert_eq!(forced.copied, vec![ObjectId::from("notes.txt")]);
+    assert!(forced.conflicts.is_empty(), "{forced:?}");
+    assert_eq!(std::fs::read(&dest_path).unwrap(), b"local content");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn push_to_a_hashless_vault_copies_a_symlinked_file_only_once() {
+    // The fs side marks the symlink with META_SYMLINK; the crypt destination has no content
+    // hash and reports no marker, so the fallback comparison must still see the next push as
+    // unchanged instead of re-copying the file every time.
+    let local_dir = tempfile::tempdir().unwrap();
+    let remote_dir = tempfile::tempdir().unwrap();
+    std::fs::write(local_dir.path().join("real.txt"), b"content").unwrap();
+    std::os::unix::fs::symlink("real.txt", local_dir.path().join("link.txt")).unwrap();
+    let local = fs_backed_vault(local_dir.path().to_path_buf());
+    let remote = crate::origin::crypt::OriginCrypt::new(
+        Box::new(fs_origin(remote_dir.path())),
+        crate::crypt::CryptKey::generate().unwrap(),
+    );
+    let root = ObjectId::from("");
+
+    let first = local.push(&root, &remote).await.unwrap();
+    let mut copied: Vec<&str> = first.copied.iter().map(|id| id.as_str()).collect();
+    copied.sort();
+    assert_eq!(copied, vec!["link.txt", "real.txt"], "{first:?}");
+    assert!(first.conflicts.is_empty(), "{first:?}");
+
+    let second = local.push(&root, &remote).await.unwrap();
+    assert!(
+        second.copied.is_empty(),
+        "the second push copied {:?}",
+        second.copied
+    );
+    assert_eq!(second.unchanged, 2, "{second:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn push_does_not_carry_the_source_symlink_marker_to_the_destination() {
+    // An origin that stores the object metadata from `put` verbatim must not be told the new
+    // entry is a symlink just because the source's local directory entry was one.
+    let local_dir = tempfile::tempdir().unwrap();
+    std::fs::write(local_dir.path().join("real.txt"), b"content").unwrap();
+    std::os::unix::fs::symlink("real.txt", local_dir.path().join("link.txt")).unwrap();
+    let local = fs_backed_vault(local_dir.path().to_path_buf());
+    let remote = MapOrigin::empty();
+
+    local.push(&ObjectId::from(""), &remote).await.unwrap();
+
+    let stored = remote.get(&ObjectId::from("link.txt")).await.unwrap();
+    let meta = stored.get_meta().unwrap();
+    assert!(
+        !meta.extra.contains_key(crate::object::META_SYMLINK),
+        "{meta:?}"
+    );
 }
 
 #[tokio::test]
@@ -1027,6 +1451,7 @@ async fn push_skips_symlinks_leaving_the_vault_and_copies_everything_else() {
     let mut on_remote: Vec<String> = std::fs::read_dir(remote_dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with(".nimbus-hash."))
         .collect();
     on_remote.sort();
     assert_eq!(on_remote, vec!["a.txt", "z.txt"]);
@@ -1118,6 +1543,261 @@ impl Origin for RefusingOrigin {
     }
 }
 
+/// An fs origin whose next `fetch` returns a stream whose first item is an error; later fetches
+/// read normally. Reproduces a `send` failing after `put` created a destination placeholder.
+struct FailOnceFetchOrigin {
+    inner: crate::origin::fs::OriginFileSystem,
+    fail_next_fetch: AtomicBool,
+}
+
+impl FailOnceFetchOrigin {
+    fn new(root: std::path::PathBuf) -> Self {
+        FailOnceFetchOrigin {
+            inner: crate::origin::fs::OriginFileSystem::new(root),
+            fail_next_fetch: AtomicBool::new(true),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Origin for FailOnceFetchOrigin {
+    async fn fetch(&self, id: &ObjectId) -> VaultResult<ByteStream> {
+        if self.fail_next_fetch.swap(false, Ordering::SeqCst) {
+            return Ok(Box::pin(stream::once(async {
+                Err::<Bytes, _>(VaultError::OriginError(
+                    "simulated source stream failure".to_string(),
+                ))
+            })));
+        }
+        self.inner.fetch(id).await
+    }
+    async fn list(&self, id: &ObjectId) -> VaultResult<Vec<Object>> {
+        self.inner.list(id).await
+    }
+    async fn get(&self, id: &ObjectId) -> VaultResult<Object> {
+        self.inner.get(id).await
+    }
+    async fn put(&self, object: &mut Object, destination: &ObjectId) -> VaultResult<Object> {
+        self.inner.put(object, destination).await
+    }
+    async fn send(&self, object: &Object, payload: ByteStream) -> VaultResult<()> {
+        self.inner.send(object, payload).await
+    }
+    async fn delete(&self, id: &ObjectId) -> VaultResult<()> {
+        self.inner.delete(id).await
+    }
+}
+
+fn failing_fetch_source(root: std::path::PathBuf) -> Vault {
+    Vault::from_parts(
+        "local".to_string(),
+        Arc::new(FailOnceFetchOrigin::new(root)),
+        ObjectId::from(""),
+    )
+    .unwrap()
+}
+
+/// An fs destination wrapper whose `send` plays a concurrent writer and then fails: it writes
+/// `contents` into the placeholder and, when `touched_secs_ago` is set, re-stamps its mtime, so
+/// rollback must leave that file alone. An empty `contents` with a new mtime is the subtle case:
+/// still zero bytes, but no longer the file `put` created.
+struct FillingSendOrigin {
+    inner: crate::origin::fs::OriginFileSystem,
+    root: std::path::PathBuf,
+    contents: &'static [u8],
+    touched_secs_ago: Option<u64>,
+}
+
+impl FillingSendOrigin {
+    fn new(root: &std::path::Path, contents: &'static [u8], touched_secs_ago: Option<u64>) -> Self {
+        FillingSendOrigin {
+            inner: fs_origin(root),
+            root: root.to_path_buf(),
+            contents,
+            touched_secs_ago,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Origin for FillingSendOrigin {
+    async fn fetch(&self, id: &ObjectId) -> VaultResult<ByteStream> {
+        self.inner.fetch(id).await
+    }
+    async fn list(&self, id: &ObjectId) -> VaultResult<Vec<Object>> {
+        self.inner.list(id).await
+    }
+    async fn get(&self, id: &ObjectId) -> VaultResult<Object> {
+        self.inner.get(id).await
+    }
+    async fn put(&self, object: &mut Object, destination: &ObjectId) -> VaultResult<Object> {
+        self.inner.put(object, destination).await
+    }
+    async fn send(&self, object: &Object, _payload: ByteStream) -> VaultResult<()> {
+        let relative = object.get_id().to_string();
+        let relative = relative.trim_start_matches('/');
+        let path = self.root.join(relative);
+        std::fs::write(&path, self.contents).unwrap();
+        if let Some(secs_ago) = self.touched_secs_ago {
+            set_mtime(&path, secs_ago);
+        }
+        Err(VaultError::OriginError(
+            "simulated send failure".to_string(),
+        ))
+    }
+    async fn delete(&self, id: &ObjectId) -> VaultResult<()> {
+        self.inner.delete(id).await
+    }
+}
+
+#[tokio::test]
+async fn a_failed_push_leaves_no_placeholder_at_a_missing_destination() {
+    let local_dir = tempfile::tempdir().unwrap();
+    let remote_dir = tempfile::tempdir().unwrap();
+    std::fs::write(local_dir.path().join("notes.txt"), b"source bytes").unwrap();
+    set_mtime(&local_dir.path().join("notes.txt"), 3600);
+    let local = failing_fetch_source(local_dir.path().to_path_buf());
+    let remote = fs_origin(remote_dir.path());
+
+    let result = local.push(&ObjectId::from(""), &remote).await;
+
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        std::fs::read_dir(remote_dir.path())
+            .unwrap()
+            .next()
+            .is_none(),
+        "a failed first push must leave no placeholder or hash sidecar at the destination"
+    );
+}
+
+#[tokio::test]
+async fn a_retried_push_after_a_failed_send_copies_the_file() {
+    let local_dir = tempfile::tempdir().unwrap();
+    let remote_dir = tempfile::tempdir().unwrap();
+    std::fs::write(local_dir.path().join("notes.txt"), b"source bytes").unwrap();
+    set_mtime(&local_dir.path().join("notes.txt"), 3600);
+    let local = failing_fetch_source(local_dir.path().to_path_buf());
+    let remote = fs_origin(remote_dir.path());
+
+    let first = local.push(&ObjectId::from(""), &remote).await;
+    assert!(first.is_err(), "{first:?}");
+
+    let retried = local.push(&ObjectId::from(""), &remote).await.unwrap();
+    assert_eq!(retried.copied, vec![ObjectId::from("notes.txt")]);
+    assert!(retried.conflicts.is_empty(), "{retried:?}");
+    assert_eq!(
+        std::fs::read(remote_dir.path().join("notes.txt")).unwrap(),
+        b"source bytes"
+    );
+}
+
+#[tokio::test]
+async fn a_pull_after_a_failed_push_leaves_the_source_bytes_intact() {
+    let local_dir = tempfile::tempdir().unwrap();
+    let remote_dir = tempfile::tempdir().unwrap();
+    std::fs::write(local_dir.path().join("notes.txt"), b"source bytes").unwrap();
+    set_mtime(&local_dir.path().join("notes.txt"), 3600);
+    let local = failing_fetch_source(local_dir.path().to_path_buf());
+    let remote = fs_origin(remote_dir.path());
+
+    let push = local.push(&ObjectId::from(""), &remote).await;
+    assert!(push.is_err(), "{push:?}");
+
+    let pulled = local.pull(&ObjectId::from(""), &remote).await.unwrap();
+    assert!(pulled.copied.is_empty(), "{pulled:?}");
+    assert!(pulled.conflicts.is_empty(), "{pulled:?}");
+    assert_eq!(
+        std::fs::read(local_dir.path().join("notes.txt")).unwrap(),
+        b"source bytes"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_send_onto_an_existing_destination_keeps_its_old_bytes() {
+    let local_dir = tempfile::tempdir().unwrap();
+    let remote_dir = tempfile::tempdir().unwrap();
+    std::fs::write(local_dir.path().join("notes.txt"), b"new source").unwrap();
+    set_mtime(&local_dir.path().join("notes.txt"), 60);
+    std::fs::write(remote_dir.path().join("notes.txt"), b"old destination").unwrap();
+    set_mtime(&remote_dir.path().join("notes.txt"), 3600);
+    let local = failing_fetch_source(local_dir.path().to_path_buf());
+    let remote = fs_origin(remote_dir.path());
+
+    let result = local.push(&ObjectId::from(""), &remote).await;
+
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(
+        std::fs::read(remote_dir.path().join("notes.txt")).unwrap(),
+        b"old destination"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_send_keeps_a_placeholder_a_concurrent_writer_filled() {
+    let local_dir = tempfile::tempdir().unwrap();
+    let remote_dir = tempfile::tempdir().unwrap();
+    std::fs::write(local_dir.path().join("notes.txt"), b"source bytes").unwrap();
+    set_mtime(&local_dir.path().join("notes.txt"), 3600);
+    let local = fs_backed_vault(local_dir.path().to_path_buf());
+    let remote = FillingSendOrigin::new(remote_dir.path(), b"concurrent writer", None);
+
+    let result = local.push(&ObjectId::from(""), &remote).await;
+
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(
+        std::fs::read(remote_dir.path().join("notes.txt")).unwrap(),
+        b"concurrent writer"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_send_keeps_an_empty_placeholder_another_writer_re_stamped() {
+    let local_dir = tempfile::tempdir().unwrap();
+    let remote_dir = tempfile::tempdir().unwrap();
+    std::fs::write(local_dir.path().join("notes.txt"), b"source bytes").unwrap();
+    set_mtime(&local_dir.path().join("notes.txt"), 3600);
+    let local = fs_backed_vault(local_dir.path().to_path_buf());
+    let remote = FillingSendOrigin::new(remote_dir.path(), b"", Some(60));
+
+    let result = local.push(&ObjectId::from(""), &remote).await;
+
+    assert!(result.is_err(), "{result:?}");
+    assert!(remote_dir.path().join("notes.txt").exists());
+}
+
+#[tokio::test]
+async fn a_failed_push_into_a_crypt_vault_leaves_nothing_and_the_retry_copies_the_file() {
+    // `OriginCrypt::put` seals an empty payload stamped with the source's mtime rather than
+    // "now"; the rollback must still recognise that as the untouched placeholder.
+    let local_dir = tempfile::tempdir().unwrap();
+    let remote_dir = tempfile::tempdir().unwrap();
+    std::fs::write(local_dir.path().join("notes.txt"), b"source bytes").unwrap();
+    set_mtime(&local_dir.path().join("notes.txt"), 3600);
+    let local = failing_fetch_source(local_dir.path().to_path_buf());
+    let remote = crate::origin::crypt::OriginCrypt::new(
+        Box::new(fs_origin(remote_dir.path())),
+        crate::crypt::CryptKey::from_bytes([7; 32]),
+    );
+
+    let failed = local.push(&ObjectId::from(""), &remote).await;
+    assert!(failed.is_err(), "{failed:?}");
+    assert!(matches!(
+        remote.get(&ObjectId::from("notes.txt")).await,
+        Err(VaultError::NotFound(_))
+    ));
+
+    let retried = local.push(&ObjectId::from(""), &remote).await.unwrap();
+    assert_eq!(retried.copied, vec![ObjectId::from("notes.txt")]);
+    assert!(retried.conflicts.is_empty(), "{retried:?}");
+    let mut stream = remote.fetch(&ObjectId::from("notes.txt")).await.unwrap();
+    let mut copied = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        copied.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(copied, b"source bytes");
+}
+
 #[tokio::test]
 async fn an_entry_the_source_refuses_leaves_nothing_behind_at_the_destination() {
     // Anything that can be refused (listing a directory, opening a file) must happen before
@@ -1143,7 +1823,335 @@ async fn an_entry_the_source_refuses_leaves_nothing_behind_at_the_destination() 
     let mut on_dst: Vec<String> = std::fs::read_dir(dst_dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with(".nimbus-hash."))
         .collect();
     on_dst.sort();
     assert_eq!(on_dst, vec!["ok.txt"]);
+}
+
+// --- regressions: sync refreshes a file edited after its directory was listed ---
+
+const LISTED_SECS: u64 = 1_600_000_000;
+const MIDDLE_SECS: u64 = 1_650_000_000;
+const EDITED_SECS: u64 = 1_700_000_000;
+const EDITED_BYTES: &[u8] = b"edited after listing";
+
+fn fixed_time(secs: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+}
+
+fn set_mtime_at(path: &std::path::Path, secs: u64) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(fixed_time(secs))
+        .unwrap();
+}
+
+fn write_note_at(root: &std::path::Path, bytes: &[u8], secs: u64) {
+    let path = root.join("note.txt");
+    std::fs::write(&path, bytes).unwrap();
+    set_mtime_at(&path, secs);
+}
+
+fn file_mtime(path: &std::path::Path) -> std::time::SystemTime {
+    std::fs::metadata(path).unwrap().modified().unwrap()
+}
+
+/// An fs origin that runs `hook` once right after it lists `trigger`. The returned listing still
+/// carries the old metadata, so a sync using it would copy new bytes under the old timestamp.
+struct HookedListOrigin {
+    inner: crate::origin::fs::OriginFileSystem,
+    trigger: ObjectId,
+    hook: Box<dyn Fn() + Send + Sync>,
+    fired: AtomicBool,
+}
+
+impl HookedListOrigin {
+    fn new(
+        root: &std::path::Path,
+        trigger: ObjectId,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        HookedListOrigin {
+            inner: crate::origin::fs::OriginFileSystem::new(root.to_path_buf()),
+            trigger,
+            hook: Box::new(hook),
+            fired: AtomicBool::new(false),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Origin for HookedListOrigin {
+    async fn fetch(&self, id: &ObjectId) -> VaultResult<ByteStream> {
+        self.inner.fetch(id).await
+    }
+    async fn list(&self, id: &ObjectId) -> VaultResult<Vec<Object>> {
+        let children = self.inner.list(id).await?;
+        if id == &self.trigger && !self.fired.swap(true, Ordering::SeqCst) {
+            (self.hook)();
+        }
+        Ok(children)
+    }
+    async fn get(&self, id: &ObjectId) -> VaultResult<Object> {
+        self.inner.get(id).await
+    }
+    async fn put(&self, object: &mut Object, destination: &ObjectId) -> VaultResult<Object> {
+        self.inner.put(object, destination).await
+    }
+    async fn send(&self, object: &Object, payload: ByteStream) -> VaultResult<()> {
+        self.inner.send(object, payload).await
+    }
+    async fn delete(&self, id: &ObjectId) -> VaultResult<()> {
+        self.inner.delete(id).await
+    }
+}
+
+/// An fs origin that counts calls to `get`, to check sync only refreshes files it may copy.
+struct CountingGetOrigin {
+    inner: crate::origin::fs::OriginFileSystem,
+    get_calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Origin for CountingGetOrigin {
+    async fn fetch(&self, id: &ObjectId) -> VaultResult<ByteStream> {
+        self.inner.fetch(id).await
+    }
+    async fn list(&self, id: &ObjectId) -> VaultResult<Vec<Object>> {
+        self.inner.list(id).await
+    }
+    async fn get(&self, id: &ObjectId) -> VaultResult<Object> {
+        self.get_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(id).await
+    }
+    async fn put(&self, object: &mut Object, destination: &ObjectId) -> VaultResult<Object> {
+        self.inner.put(object, destination).await
+    }
+    async fn send(&self, object: &Object, payload: ByteStream) -> VaultResult<()> {
+        self.inner.send(object, payload).await
+    }
+    async fn delete(&self, id: &ObjectId) -> VaultResult<()> {
+        self.inner.delete(id).await
+    }
+}
+
+/// An fs origin whose `list` reports full metadata while its `get` omits the modification time
+/// and content hash, like an origin whose read and listing commands report different fields.
+struct SparseGetOrigin {
+    inner: crate::origin::fs::OriginFileSystem,
+}
+
+#[async_trait::async_trait]
+impl Origin for SparseGetOrigin {
+    async fn fetch(&self, id: &ObjectId) -> VaultResult<ByteStream> {
+        self.inner.fetch(id).await
+    }
+    async fn list(&self, id: &ObjectId) -> VaultResult<Vec<Object>> {
+        self.inner.list(id).await
+    }
+    async fn get(&self, id: &ObjectId) -> VaultResult<Object> {
+        let mut object = self.inner.get(id).await?;
+        if let Some(mut meta) = object.get_meta() {
+            meta.modified = None;
+            meta.content_hash = None;
+            object.set_meta(meta);
+        }
+        Ok(object)
+    }
+    async fn put(&self, object: &mut Object, destination: &ObjectId) -> VaultResult<Object> {
+        self.inner.put(object, destination).await
+    }
+    async fn send(&self, object: &Object, payload: ByteStream) -> VaultResult<()> {
+        self.inner.send(object, payload).await
+    }
+    async fn delete(&self, id: &ObjectId) -> VaultResult<()> {
+        self.inner.delete(id).await
+    }
+}
+
+#[tokio::test]
+async fn push_copies_a_file_edited_after_listing_with_edited_bytes_and_mtime_then_skips_it() {
+    let local_dir = tempfile::tempdir().unwrap();
+    let remote_dir = tempfile::tempdir().unwrap();
+    write_note_at(local_dir.path(), b"listed", LISTED_SECS);
+    let note = local_dir.path().join("note.txt");
+    let origin = HookedListOrigin::new(local_dir.path(), ObjectId::from(""), move || {
+        std::fs::write(&note, EDITED_BYTES).unwrap();
+        set_mtime_at(&note, EDITED_SECS);
+    });
+    let local =
+        Vault::from_parts("local".to_string(), Arc::new(origin), ObjectId::from("")).unwrap();
+    let remote = fs_origin(remote_dir.path());
+    let root = ObjectId::from("");
+
+    let first = local.push(&root, &remote).await.unwrap();
+    assert_eq!(first.copied, vec![ObjectId::from("note.txt")]);
+    assert!(first.conflicts.is_empty(), "{first:?}");
+    let copied = remote_dir.path().join("note.txt");
+    assert_eq!(std::fs::read(&copied).unwrap(), EDITED_BYTES);
+    assert_eq!(file_mtime(&copied), fixed_time(EDITED_SECS));
+
+    let second = local.push(&root, &remote).await.unwrap();
+    assert!(second.copied.is_empty(), "{second:?}");
+    assert_eq!(second.unchanged, 1, "{second:?}");
+    assert!(second.conflicts.is_empty(), "{second:?}");
+}
+
+#[tokio::test]
+async fn pull_copies_a_file_edited_after_listing_with_edited_bytes_and_mtime_then_skips_it() {
+    let remote_dir = tempfile::tempdir().unwrap();
+    let local_dir = tempfile::tempdir().unwrap();
+    write_note_at(remote_dir.path(), b"listed", LISTED_SECS);
+    let note = remote_dir.path().join("note.txt");
+    let remote = HookedListOrigin::new(remote_dir.path(), ObjectId::from(""), move || {
+        std::fs::write(&note, EDITED_BYTES).unwrap();
+        set_mtime_at(&note, EDITED_SECS);
+    });
+    let local = fs_backed_vault(local_dir.path().to_path_buf());
+    let root = ObjectId::from("");
+
+    let first = local.pull(&root, &remote).await.unwrap();
+    assert_eq!(first.copied, vec![ObjectId::from("note.txt")]);
+    assert!(first.conflicts.is_empty(), "{first:?}");
+    let copied = local_dir.path().join("note.txt");
+    assert_eq!(std::fs::read(&copied).unwrap(), EDITED_BYTES);
+    assert_eq!(file_mtime(&copied), fixed_time(EDITED_SECS));
+
+    let second = local.pull(&root, &remote).await.unwrap();
+    assert!(second.copied.is_empty(), "{second:?}");
+    assert_eq!(second.unchanged, 1, "{second:?}");
+    assert!(second.conflicts.is_empty(), "{second:?}");
+}
+
+#[tokio::test]
+async fn an_unchanged_sync_does_not_call_source_get() {
+    let local_dir = tempfile::tempdir().unwrap();
+    let remote_dir = tempfile::tempdir().unwrap();
+    write_note_at(local_dir.path(), b"same bytes", LISTED_SECS);
+    let origin = Arc::new(CountingGetOrigin {
+        inner: fs_origin(local_dir.path()),
+        get_calls: AtomicUsize::new(0),
+    });
+    let local = Vault::from_parts("local".to_string(), origin.clone(), ObjectId::from("")).unwrap();
+    let remote = fs_origin(remote_dir.path());
+    let root = ObjectId::from("");
+
+    let first = local.push(&root, &remote).await.unwrap();
+    assert_eq!(first.copied, vec![ObjectId::from("note.txt")]);
+    assert_eq!(
+        origin.get_calls.load(Ordering::SeqCst),
+        1,
+        "the initial copy refreshes the listed file once"
+    );
+
+    let second = local.push(&root, &remote).await.unwrap();
+    assert!(second.copied.is_empty(), "{second:?}");
+    assert_eq!(second.unchanged, 1, "{second:?}");
+    assert_eq!(
+        origin.get_calls.load(Ordering::SeqCst),
+        1,
+        "an unchanged file must not cost an extra get"
+    );
+}
+
+#[tokio::test]
+async fn a_file_newer_after_refresh_is_copied_over_a_stale_destination_newer_conflict() {
+    let local_dir = tempfile::tempdir().unwrap();
+    let remote_dir = tempfile::tempdir().unwrap();
+    write_note_at(local_dir.path(), b"listed", LISTED_SECS);
+    let remote_note = remote_dir.path().join("note.txt");
+    std::fs::write(&remote_note, b"destination").unwrap();
+    set_mtime_at(&remote_note, MIDDLE_SECS);
+    let note = local_dir.path().join("note.txt");
+    let origin = HookedListOrigin::new(local_dir.path(), ObjectId::from(""), move || {
+        std::fs::write(&note, EDITED_BYTES).unwrap();
+        set_mtime_at(&note, EDITED_SECS);
+    });
+    let local =
+        Vault::from_parts("local".to_string(), Arc::new(origin), ObjectId::from("")).unwrap();
+    let remote = fs_origin(remote_dir.path());
+    let root = ObjectId::from("");
+
+    let report = local.push(&root, &remote).await.unwrap();
+    assert_eq!(
+        report.copied,
+        vec![ObjectId::from("note.txt")],
+        "the listing looked older than the destination, but the refreshed source is newer"
+    );
+    assert!(report.conflicts.is_empty(), "{report:?}");
+    assert_eq!(std::fs::read(&remote_note).unwrap(), EDITED_BYTES);
+    assert_eq!(file_mtime(&remote_note), fixed_time(EDITED_SECS));
+}
+
+#[tokio::test]
+async fn an_origin_whose_get_omits_metadata_keeps_the_listed_mtime_in_the_copy() {
+    let local_dir = tempfile::tempdir().unwrap();
+    let remote_dir = tempfile::tempdir().unwrap();
+    write_note_at(local_dir.path(), b"payload", LISTED_SECS);
+    let origin = SparseGetOrigin {
+        inner: fs_origin(local_dir.path()),
+    };
+    let local =
+        Vault::from_parts("local".to_string(), Arc::new(origin), ObjectId::from("")).unwrap();
+    let remote = fs_origin(remote_dir.path());
+    let root = ObjectId::from("");
+
+    let report = local.push(&root, &remote).await.unwrap();
+    assert_eq!(report.copied, vec![ObjectId::from("note.txt")]);
+    let copied = remote_dir.path().join("note.txt");
+    assert_eq!(std::fs::read(&copied).unwrap(), b"payload");
+    assert_eq!(
+        file_mtime(&copied),
+        fixed_time(LISTED_SECS),
+        "the listing's mtime is filled in when the fresh get omits it"
+    );
+}
+
+#[tokio::test]
+async fn a_listed_file_that_became_a_folder_is_synced_as_a_folder() {
+    let local_dir = tempfile::tempdir().unwrap();
+    let remote_dir = tempfile::tempdir().unwrap();
+    write_note_at(local_dir.path(), b"listed", LISTED_SECS);
+    let note = local_dir.path().join("note.txt");
+    let origin = HookedListOrigin::new(local_dir.path(), ObjectId::from(""), move || {
+        std::fs::remove_file(&note).unwrap();
+        std::fs::create_dir(&note).unwrap();
+        std::fs::write(note.join("inside.txt"), b"inside").unwrap();
+    });
+    let local =
+        Vault::from_parts("local".to_string(), Arc::new(origin), ObjectId::from("")).unwrap();
+    let remote = fs_origin(remote_dir.path());
+
+    let report = local.push(&ObjectId::from(""), &remote).await.unwrap();
+
+    assert!(report.conflicts.is_empty(), "{report:?}");
+    assert_eq!(
+        std::fs::read(remote_dir.path().join("note.txt/inside.txt")).unwrap(),
+        b"inside"
+    );
+}
+
+#[tokio::test]
+async fn content_that_differs_under_equal_size_and_mtime_is_copied_when_get_omits_the_hash() {
+    let local_dir = tempfile::tempdir().unwrap();
+    let remote_dir = tempfile::tempdir().unwrap();
+    write_note_at(local_dir.path(), b"AAAA", LISTED_SECS);
+    write_note_at(remote_dir.path(), b"BBBB", LISTED_SECS);
+    let origin = SparseGetOrigin {
+        inner: fs_origin(local_dir.path()),
+    };
+    let local =
+        Vault::from_parts("local".to_string(), Arc::new(origin), ObjectId::from("")).unwrap();
+    let remote = fs_origin(remote_dir.path());
+
+    let report = local.push(&ObjectId::from(""), &remote).await.unwrap();
+
+    assert_eq!(report.copied, vec![ObjectId::from("note.txt")]);
+    assert_eq!(
+        std::fs::read(remote_dir.path().join("note.txt")).unwrap(),
+        b"AAAA"
+    );
 }

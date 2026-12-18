@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  App-bundle property list for nimbus-gui.
+
+  packaging/macos/build.sh fills in both version keys below from the workspace version in
+  Cargo.toml (the placeholder token is replaced in the whole file).
+  The bundle identifier is io.github.peachgb.nimbus, matching the project repository
+  (https://github.com/PeachGB/nimbus); change it in both files together. There is no
+  CFBundleDocumentTypes entry: Finder open requests arrive as Apple events, which
+  nimbus-gui does not read, so a folder is passed only as a launch argument.
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Nimbus</string>
+	<key>CFBundleExecutable</key>
+	<string>nimbus-gui</string>
+	<key>CFBundleIconFile</key>
+	<string>Nimbus.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.peachgb.nimbus</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Nimbus</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>12.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 Arián Luca Mateos. Licensed under the MIT License or the Apache License, Version 2.0, at your option.</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+</dict>
+</plist>

@@ -1,10 +1,12 @@
 # nimbus-cli
 
-An interactive shell for managing **vaults** — commands to navigate, transfer, and sync objects across any configured origin (local filesystem, HTTP API, another vault, or a custom shell command).
+An interactive shell for managing **vaults** — commands to navigate, transfer, and sync objects across any configured origin (local filesystem, HTTP API, S3-compatible bucket, another vault, or a custom shell command).
 
 A vault is a logical tree of objects (folders and files, conceptually) backed by a pluggable **origin** — the actual backend the data lives in. This CLI is a thin frontend over [`nimbus-core`](https://github.com/PeachGB/nimbus/tree/main/crates/core) (which owns the `App`/session state) and [`nimbus-vault`](https://github.com/PeachGB/nimbus/tree/main/crates/vault) (which implements the vault/origin model and does the actual work).
 
-[`nimbus-tui`](https://github.com/PeachGB/nimbus/tree/main/crates/tui) (`cargo install nimbus-tui`) is the other frontend over the same `App`: a ranger-style file manager, which shows a whole vault at once where this shows one command's worth. It's the easier one to start from; this one is where scripting and one-shot commands live.
+[`nimbus-tui`](https://github.com/PeachGB/nimbus/tree/main/crates/tui) (`cargo install nimbus-tui`) and [`nimbus-gui`](https://github.com/PeachGB/nimbus/tree/main/crates/gui) are the other frontends over the same `App`: a ranger-style terminal file manager and a desktop one, which show a whole vault at once where this shows one command's worth. They're the easier ones to start from; this one is where scripting and one-shot commands live.
+
+> New in 0.4.0 (unreleased). Until then, build from a checkout: `cargo install --path crates/gui`
 
 ## How it works
 
@@ -41,7 +43,7 @@ Set `default_local_vault = false` if you don't want the CLI touching your filesy
 
 ### Vault definitions
 
-Each vault you register (other than the automatic `LOCAL` one) is defined by its own `.toml` file — see [`crates/vault/README.md`](https://github.com/PeachGB/nimbus/blob/main/crates/vault/README.md) for the full `origin_config` shape (`fs`, `http`, `command`, `vault`, `crypt`), including [`[origin_config.auth]`](https://github.com/PeachGB/nimbus/blob/main/crates/vault/README.md#authenticating-an-http-origin) for an `http` origin that needs credentials (a [`nimbus-daemon`](https://github.com/PeachGB/nimbus/blob/main/crates/daemon/README.md), typically — keep the token in an environment variable, not in the config file). Register one with:
+Each vault you register (other than the automatic `LOCAL` one) is defined by its own `.toml` file — see [`crates/vault/README.md`](https://github.com/PeachGB/nimbus/blob/main/crates/vault/README.md) for the full `origin_config` shape (`fs`, `http`, `s3`, `command`, `vault`, `crypt`), including [`[origin_config.auth]`](https://github.com/PeachGB/nimbus/blob/main/crates/vault/README.md#authenticating-an-http-origin) for an `http` origin that needs credentials (a [`nimbus-daemon`](https://github.com/PeachGB/nimbus/blob/main/crates/daemon/README.md), typically — keep the token in an environment variable, not in the config file) and `[origin_config.tls]` for a private CA or pinned certificate. Register one with:
 
 ```
 nimbus> new /path/to/vault.toml
@@ -49,7 +51,7 @@ nimbus> new /path/to/vault.toml
 
 or launch the interactive wizard (built on [`nimbus-creator`](https://github.com/PeachGB/nimbus/tree/main/crates/creator)) by running `new` with no path — it prompts for a name, root id, origin type, that origin's fields, and whether to encrypt the vault at rest, then writes and registers the resulting `vault.toml` (an encrypted vault's new key is shown once and written only after you confirm you have a backup; see [`nimbus-creator`](https://github.com/PeachGB/nimbus/tree/main/crates/creator#encrypted-vaults)). The wizard defaults to saving under `~/.config/.nimbus/vaults/<name>.toml`, so vaults you create stay together and can be found again; the path is editable, and it refuses to overwrite an existing config. A path you type for a field (an `fs` root, an inner vault's config) is relative to the directory you ran `new` from, and is saved absolute, because paths in a saved config resolve against the config's own directory.
 
-Registering a name that's already taken by a *different* config is refused, since replacing it would leave the original vault unreachable. Use `forget <vault>` to free the name first. Re-registering the **same** config path is fine — that's how an edit to a config file gets picked up.
+Registering a name that's already taken by a *different* config is refused, since replacing it would leave the original vault unreachable. Use `forget <vault>` to free the name first. Re-registering the **same** config path is fine — that's how an edit to a config file gets picked up. Reloading the vault you currently have selected clears the selected vault and folder, so the REPL prompt returns to the root and the saved session starts at the vault list.
 
 ## Session model
 
@@ -119,7 +121,7 @@ delete <path> [vault] [-f | --force]
 
 `cp`, `mv`, `put` and `get` **never overwrite without `-f`/`--force`**, whether the destination is an existing directory that already holds that name or an existing file given as the destination. Even with `--force`, a file never replaces a directory, and a directory never replaces a file. Overwriting a file is atomic: readers see the old or the new contents, never a mix.
 
-`rename` takes a bare name, not a path; use `mv` to relocate. Both use the origin's native rename when it has one. For `fs` vaults that's a single atomic `rename(2)`, instant even for a huge directory. Other origins fall back to copying under the new name and then deleting the original. If that copy fails partway, the partial copy is removed and the original is left as it was.
+`rename` takes a bare name, not a path; use `mv` to relocate. Both use the origin's native rename when it has one. On Linux, Windows and macOS filesystems with native no-replace rename, `rename` and `mv` without `--force` refuse an existing destination atomically, even if it appeared after the live check. Origins without native rename fall back to copying then removing only what was copied: each file in a folder is re-read just before it is copied (one extra `get` per file), so an edit made after the folder was listed is copied with its own modification time and the source file is still removed. Files added to the original after the listing, or edited after they were re-read, are kept (under the old name for `rename`) and reported as a partial completion. If a listed file has become a folder, the copy fails and names its path. Edits are recognised from the origin's size, modification time or content hash, so on an origin whose `get`/`list` carry none of those an edited file looks unchanged and is removed. If that copy fails partway, Nimbus removes the partial copy and keeps the original. Origins without atomic no-replace support still have a race with concurrent writers.
 
 ### Paths
 
@@ -143,6 +145,12 @@ nimbus> mv docs archive:/2026                # directories move recursively
 
 The destination may be an existing directory (the object keeps its name) or a path that doesn't exist yet (it lands under that new name). An existing *file* as the destination, or one with the same name inside the destination directory, is refused unless `--force` is given.
 
+`cp` and `mv` refuse to place an object onto itself or inside its own directory tree.
+For filesystem-backed vaults this also detects overlapping roots in different vault
+configs and aliases through symlinked directories; for S3-compatible vaults it detects
+overlapping key prefixes in the same bucket, including one prefix inside another. Moving
+or copying through another vault therefore cannot delete the copy along with its source.
+
 ### Syncing with a remote origin
 
 ```
@@ -150,7 +158,9 @@ push [vault] [-f | --force]    # send local changes to the vault's origin
 pull [vault] [-f | --force]    # bring changes from the origin into the vault
 ```
 
-`push`/`pull` recursively sync an entire subtree, copying only files that are **newer** on the source side or missing on the destination. Copies keep the source's modification time, so running the same `push` twice transfers nothing the second time. A destination file that is *newer* than the source (edited since the last sync) is **left alone and reported**, not overwritten:
+> New in 0.4.0 (unreleased): content-hash conflict detection. Until then, clone the repo and build from the checkout: `cargo install --path crates/cli`
+
+`push`/`pull` recursively sync an entire subtree, copying missing files, files **newer** on the source side, and files whose content differs even when their size and modification time match. When both sides expose a SHA-256 content hash, equal content with different timestamps is unchanged, which avoids false conflicts and wasted copies. Before deciding on or copying a source file that is not already identical, sync re-reads it with `get` and combines that with the listing, so a file edited after its folder was listed is copied with its fresh bytes and metadata and a stale-looking destination conflict is re-evaluated; unchanged files cost no extra request and every other source file costs one extra `get` per sync. Copies keep the source's modification time and content hash, so running the same `push` twice transfers nothing the second time. A destination file that is *newer* than the source (edited since the last sync) with different content is **left alone and reported**, not overwritten:
 
 ```
 copied 1, unchanged 12, 1 conflict
@@ -200,9 +210,9 @@ loads its config and session, so they work even when those can't load.
 
 ## Writing a custom origin
 
-If none of the built-in origins (`fs`, `http`, `vault`) fit your backend, `command` lets you wire up arbitrary shell commands. Each operation gets its own command template with `{id}`, `{name}`, `{size}`, `{content_type}`, `{modified}`, `{kind}` (`leaf`/`branch`) and `{destination}` (where applicable) substituted in, plus any custom `extras` you define — see [`crates/vault/README.md`](https://github.com/PeachGB/nimbus/blob/main/crates/vault/README.md) for the full reference:
+If none of the built-in origins (`fs`, `http`, `s3`, `vault`, `crypt`) fit your backend, `command` lets you wire up arbitrary shell commands. Each operation gets its own command template with `{id}`, `{name}`, `{size}`, `{content_type}`, `{modified}`, `{kind}` (`leaf`/`branch`) and `{destination}` (where applicable) substituted in, plus any custom `extras` you define — see [`crates/vault/README.md`](https://github.com/PeachGB/nimbus/blob/main/crates/vault/README.md) for the full reference:
 
-- `list_cmd` / `get_cmd` must print JSON on stdout matching the object schema — serde's externally-tagged enum, i.e. `{"Leaf": {"name": ..., "id": ..., "meta": {...}}}` or `{"Branch": {..., "children": null}}`.
+- `list_cmd` / `get_cmd` must print JSON on stdout matching the object schema — serde's externally-tagged enum, i.e. `{"Leaf": {"name": ..., "id": ..., "meta": {...}}}` or `{"Branch": {..., "children": null}}`. `meta` may include an optional `content_hash` (SHA-256, 64 lowercase hex characters) of the payload; origins that don't provide one fall back to metadata and modification times for sync decisions.
 - `fetch_cmd` streams raw content bytes to stdout.
 - `send_cmd` reads the payload from stdin.
 - `put_cmd`/`delete_cmd` just need to succeed (exit code 0); stderr is captured for error reporting on failure.
@@ -218,7 +228,7 @@ If none of the built-in origins (`fs`, `http`, `vault`) fit your backend, `comma
 
 ## Testing against other origins
 
-[`test/`](https://github.com/PeachGB/nimbus/blob/main/crates/cli/test/README.md) holds a vault config per origin type (`fs`, `http`, `command`, a vault wrapping another vault, and an encrypted `crypt` vault whose key, `TEST-ONLY.key`, is public in the repository and must never protect real data), including reference `http` and `command` origin implementations to run them against. Their paths are relative to each config file, so they work from any directory; export a scratch `XDG_STATE_HOME` before you start so your real vault registry is left untouched — see that README for the per-origin walkthrough.
+[`test/`](https://github.com/PeachGB/nimbus/blob/main/crates/cli/test/README.md) holds a vault config for several origin types (`fs`, `http`, `command`, a vault wrapping another vault, and an encrypted `crypt` vault whose key, `TEST-ONLY.key`, is public in the repository and must never protect real data), including reference `http` and `command` origin implementations to run them against. The `s3` origin is tested in `nimbus-vault` against an in-memory store and a fake HTTP S3 server, since it needs a bucket or a mock. Their paths are relative to each config file, so they work from any directory; export a scratch `XDG_STATE_HOME` before you start so your real vault registry is left untouched — see that README for the per-origin walkthrough.
 
 ## License
 

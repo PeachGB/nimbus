@@ -826,3 +826,635 @@ async fn a_client_cannot_reach_the_marker_of_a_crypt_vault_the_daemon_serves() {
     );
     assert_eq!(again.list(&ObjectId::default()).await.unwrap().len(), 1);
 }
+
+// --- GET /jobs ---
+
+#[tokio::test]
+async fn the_jobs_route_is_empty_with_no_configured_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = spawn(state_for(
+        fs_vault("photos", dir.path().to_path_buf()),
+        false,
+        Auth::None,
+    ))
+    .await;
+
+    let response = reqwest::get(format!("{base}/jobs")).await.unwrap();
+
+    assert_eq!(response.status(), 200);
+    let jobs: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(jobs, serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn jobs_requires_credentials_while_health_stays_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = spawn(state_for(
+        fs_vault("photos", dir.path().to_path_buf()),
+        false,
+        Auth::Bearer {
+            token: "s3cr3t".into(),
+        },
+    ))
+    .await;
+
+    let unauthorised = reqwest::get(format!("{base}/jobs")).await.unwrap();
+    assert_eq!(unauthorised.status(), 401);
+    assert_eq!(unauthorised.headers()["www-authenticate"], "Bearer");
+
+    let authorised = reqwest::Client::new()
+        .get(format!("{base}/jobs"))
+        .bearer_auth("s3cr3t")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(authorised.status(), 200);
+    assert_eq!(
+        authorised.json::<serde_json::Value>().await.unwrap(),
+        serde_json::json!([])
+    );
+
+    let health = reqwest::get(format!("{base}/health")).await.unwrap();
+    assert_eq!(health.status(), 200);
+    assert_eq!(health.text().await.unwrap(), "ok");
+}
+
+#[tokio::test]
+async fn the_jobs_route_serves_the_scheduled_job_status_and_report() {
+    use crate::{
+        auth::AuthConfig,
+        config::{Config, Direction, JobConfig},
+        scheduler::Scheduler,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let vault_root = dir.path().join("vault");
+    let remote_root = dir.path().join("remote");
+    std::fs::create_dir_all(&vault_root).unwrap();
+    std::fs::create_dir_all(&remote_root).unwrap();
+    std::fs::write(vault_root.join("notes.txt"), b"hello").unwrap();
+    let remote = dir.path().join("remote.toml");
+    std::fs::write(
+        &remote,
+        toml::to_string(&nimbus_vault::config::OriginConfig::Fs {
+            root: remote_root.clone(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let state = state_for(fs_vault("photos", vault_root), false, Auth::None);
+    let config = Config {
+        vaults_path: dir.path().to_path_buf(),
+        bind: "127.0.0.1:0".parse().unwrap(),
+        read_only: false,
+        auth: AuthConfig::None,
+        tls: None,
+        allow_insecure_http: false,
+        access: None,
+        jobs: vec![JobConfig {
+            name: "nightly-photos".to_string(),
+            vault: "photos".to_string(),
+            remote,
+            direction: Direction::Push.to_string(),
+            schedule: "0 3 * * *".to_string(),
+            force: false,
+        }],
+    };
+    let scheduler = Scheduler::start(&config, &state).unwrap();
+    assert!(scheduler.trigger("nightly-photos"));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let status = state.jobs().snapshot().remove(0);
+        if status.report.is_some() && !status.running {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for the job run: {status:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    let base = spawn(state).await;
+    let response = reqwest::get(format!("{base}/jobs")).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let jobs: serde_json::Value = response.json().await.unwrap();
+    let job = &jobs[0];
+
+    assert_eq!(job["name"], "nightly-photos");
+    assert_eq!(job["vault"], "photos");
+    assert_eq!(job["direction"], "push");
+    assert_eq!(job["schedule"], "0 3 * * *");
+    assert_eq!(job["force"], false);
+    assert_eq!(job["state"], "scheduled");
+    assert_eq!(job["running"], false);
+    assert_eq!(job["skipped_runs"], 0);
+    let next_run = job["next_run"].as_str().expect("next_run is RFC 3339");
+    chrono::DateTime::parse_from_rfc3339(next_run).expect("next_run parses as RFC 3339");
+    let started = job["last_started"].as_str().expect("last_started set");
+    chrono::DateTime::parse_from_rfc3339(started).expect("last_started parses");
+    let finished = job["last_finished"].as_str().expect("last_finished set");
+    chrono::DateTime::parse_from_rfc3339(finished).expect("last_finished parses");
+    assert!(job["duration_ms"].as_u64().is_some());
+    assert!(job["error"].is_null());
+    assert_eq!(job["report"]["copied"], 1);
+    assert_eq!(job["report"]["unchanged"], 0);
+    assert_eq!(job["report"]["conflicts"], serde_json::json!([]));
+    assert_eq!(
+        std::fs::read(remote_root.join("notes.txt")).unwrap(),
+        b"hello"
+    );
+    drop(scheduler);
+}
+
+// --- named identities and per-vault access ---
+
+fn named_auth(names: &[&str]) -> Auth {
+    Auth::Named {
+        users: names
+            .iter()
+            .map(|name| crate::auth::NamedToken {
+                name: (*name).to_string(),
+                token: format!("{name}-secret").into(),
+            })
+            .collect(),
+    }
+}
+
+fn access_grants(grants: &[(&str, &[&str])]) -> crate::config::AccessConfig {
+    crate::config::AccessConfig(
+        grants
+            .iter()
+            .map(|(identity, vaults)| {
+                (
+                    (*identity).to_string(),
+                    vaults.iter().map(|vault| (*vault).to_string()).collect(),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn state_with_access(
+    vaults: Vec<Vault>,
+    auth: Auth,
+    access: Option<crate::config::AccessConfig>,
+) -> AppState {
+    let mut map = HashMap::new();
+    for vault in vaults {
+        map.insert(vault.get_name().clone(), vault);
+    }
+    AppState::from_parts_with_access(map, false, auth, access).unwrap()
+}
+
+async fn index_for(base: &str, token: &str) -> Vec<String> {
+    reqwest::Client::new()
+        .get(format!("{base}{VAULT_PREFIX}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_index_only_lists_vaults_granted_to_the_caller() {
+    let photos = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    std::fs::write(photos.path().join("a.txt"), b"a").unwrap();
+    std::fs::write(shared.path().join("b.txt"), b"b").unwrap();
+    let base = spawn(state_with_access(
+        vec![
+            fs_vault("photos", photos.path().to_path_buf()),
+            fs_vault("shared", shared.path().to_path_buf()),
+        ],
+        named_auth(&["alice", "bob"]),
+        Some(access_grants(&[
+            ("alice", &["photos"]),
+            ("bob", &["photos", "shared"]),
+        ])),
+    ))
+    .await;
+
+    assert_eq!(index_for(&base, "alice-secret").await, ["photos"]);
+    assert_eq!(index_for(&base, "bob-secret").await, ["photos", "shared"]);
+}
+
+#[tokio::test]
+async fn the_jobs_route_only_lists_jobs_for_vaults_granted_to_the_caller() {
+    let photos = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    let state = state_with_access(
+        vec![
+            fs_vault("photos", photos.path().to_path_buf()),
+            fs_vault("shared", shared.path().to_path_buf()),
+        ],
+        named_auth(&["alice", "bob"]),
+        Some(access_grants(&[
+            ("alice", &["photos"]),
+            ("bob", &["photos", "shared"]),
+        ])),
+    );
+    state.jobs().register(JobStatus::new(
+        "nightly-photos".to_string(),
+        "photos".to_string(),
+        crate::config::Direction::Push,
+        "0 3 * * *".to_string(),
+        false,
+        None,
+    ));
+    state.jobs().register(JobStatus::new(
+        "nightly-shared".to_string(),
+        "shared".to_string(),
+        crate::config::Direction::Pull,
+        "0 4 * * *".to_string(),
+        false,
+        None,
+    ));
+    let base = spawn(state).await;
+    let client = reqwest::Client::new();
+
+    let alice: Vec<serde_json::Value> = client
+        .get(format!("{base}/jobs"))
+        .bearer_auth("alice-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        alice
+            .iter()
+            .map(|job| job["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["nightly-photos"],
+        "alice is only granted photos"
+    );
+
+    let bob: Vec<serde_json::Value> = client
+        .get(format!("{base}/jobs"))
+        .bearer_auth("bob-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        bob.iter()
+            .map(|job| job["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["nightly-photos", "nightly-shared"]
+    );
+}
+
+#[tokio::test]
+async fn a_granted_vault_is_served_to_its_identity() {
+    let photos = tempfile::tempdir().unwrap();
+    std::fs::write(photos.path().join("a.txt"), b"a").unwrap();
+    let base = spawn(state_with_access(
+        vec![fs_vault("photos", photos.path().to_path_buf())],
+        named_auth(&["alice"]),
+        Some(access_grants(&[("alice", &["photos"])])),
+    ))
+    .await;
+
+    let response = reqwest::Client::new()
+        .get(format!("{base}{VAULT_PREFIX}/photos/list"))
+        .bearer_auth("alice-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn an_ungranted_vault_is_forbidden_with_a_plain_error() {
+    let photos = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    std::fs::write(shared.path().join("b.txt"), b"b").unwrap();
+    let base = spawn(state_with_access(
+        vec![
+            fs_vault("photos", photos.path().to_path_buf()),
+            fs_vault("shared", shared.path().to_path_buf()),
+        ],
+        named_auth(&["alice"]),
+        Some(access_grants(&[("alice", &["photos"])])),
+    ))
+    .await;
+    let client = reqwest::Client::new();
+
+    for (method, url) in [
+        (
+            reqwest::Method::GET,
+            format!("{base}{VAULT_PREFIX}/shared/list"),
+        ),
+        (
+            reqwest::Method::GET,
+            format!("{base}{VAULT_PREFIX}/shared/fetch/b.txt"),
+        ),
+        (
+            reqwest::Method::DELETE,
+            format!("{base}{VAULT_PREFIX}/shared/delete/b.txt"),
+        ),
+    ] {
+        let response = client
+            .request(method, &url)
+            .bearer_auth("alice-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403, "{url}");
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["error"], "you don't have access to vault 'shared'");
+    }
+    assert!(shared.path().join("b.txt").exists(), "nothing was deleted");
+}
+
+#[tokio::test]
+async fn an_identity_missing_from_the_access_list_sees_no_vaults() {
+    let photos = tempfile::tempdir().unwrap();
+    let base = spawn(state_with_access(
+        vec![fs_vault("photos", photos.path().to_path_buf())],
+        named_auth(&["alice", "charlie"]),
+        Some(access_grants(&[("alice", &["photos"])])),
+    ))
+    .await;
+
+    assert!(index_for(&base, "charlie-secret").await.is_empty());
+    let response = reqwest::Client::new()
+        .get(format!("{base}{VAULT_PREFIX}/photos/list"))
+        .bearer_auth("charlie-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+}
+
+#[tokio::test]
+async fn without_an_access_list_named_users_keep_access_to_every_vault() {
+    let photos = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    let base = spawn(state_with_access(
+        vec![
+            fs_vault("photos", photos.path().to_path_buf()),
+            fs_vault("shared", shared.path().to_path_buf()),
+        ],
+        named_auth(&["alice"]),
+        None,
+    ))
+    .await;
+
+    assert_eq!(index_for(&base, "alice-secret").await, ["photos", "shared"]);
+    let response = reqwest::Client::new()
+        .get(format!("{base}{VAULT_PREFIX}/shared/list"))
+        .bearer_auth("alice-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn the_anonymous_identity_can_be_granted_vaults_when_auth_is_open() {
+    let photos = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    let base = spawn(state_with_access(
+        vec![
+            fs_vault("photos", photos.path().to_path_buf()),
+            fs_vault("shared", shared.path().to_path_buf()),
+        ],
+        Auth::None,
+        Some(access_grants(&[("anonymous", &["photos"])])),
+    ))
+    .await;
+
+    let names: Vec<String> = reqwest::get(format!("{base}{VAULT_PREFIX}"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(names, ["photos"]);
+
+    let response = reqwest::get(format!("{base}{VAULT_PREFIX}/shared/list"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+}
+
+// --- content hashes ---
+
+/// Wraps a real fs origin and records the `content_hash` metadata passed to each `send`, so a
+/// test can verify what the daemon handler applied or cleared.
+struct RecordingHashOrigin {
+    inner: OriginFileSystem,
+    sent_hashes: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+}
+
+#[async_trait::async_trait]
+impl Origin for RecordingHashOrigin {
+    async fn fetch(
+        &self,
+        id: &ObjectId,
+    ) -> nimbus_vault::VaultResult<nimbus_vault::origin::ByteStream> {
+        self.inner.fetch(id).await
+    }
+    async fn list(&self, id: &ObjectId) -> nimbus_vault::VaultResult<Vec<Object>> {
+        self.inner.list(id).await
+    }
+    async fn get(&self, id: &ObjectId) -> nimbus_vault::VaultResult<Object> {
+        self.inner.get(id).await
+    }
+    async fn put(
+        &self,
+        object: &mut Object,
+        destination: &ObjectId,
+    ) -> nimbus_vault::VaultResult<Object> {
+        self.inner.put(object, destination).await
+    }
+    async fn send(
+        &self,
+        object: &Object,
+        payload: nimbus_vault::origin::ByteStream,
+    ) -> nimbus_vault::VaultResult<()> {
+        self.sent_hashes
+            .lock()
+            .unwrap()
+            .push(object.get_meta().and_then(|meta| meta.content_hash));
+        self.inner.send(object, payload).await
+    }
+    async fn delete(&self, id: &ObjectId) -> nimbus_vault::VaultResult<()> {
+        self.inner.delete(id).await
+    }
+}
+
+#[test]
+fn a_malformed_content_hash_header_is_a_bad_request() {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        nimbus_vault::CONTENT_HASH_HEADER,
+        "not-a-sha256".parse().unwrap(),
+    );
+    match content_hash_header(&headers) {
+        Err(ApiError::BadRequest(reason)) => {
+            assert!(
+                reason.contains(nimbus_vault::CONTENT_HASH_HEADER),
+                "{reason}"
+            )
+        }
+        other => panic!("expected BadRequest, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_valid_or_absent_content_hash_header_parses_and_normalizes() {
+    assert!(matches!(content_hash_header(&HeaderMap::new()), Ok(None)));
+    let sha = "ab".repeat(32);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        nimbus_vault::CONTENT_HASH_HEADER,
+        sha.to_ascii_uppercase().parse().unwrap(),
+    );
+    assert_eq!(
+        content_hash_header(&headers).unwrap().as_deref(),
+        Some(sha.as_str())
+    );
+}
+
+#[tokio::test]
+async fn send_with_a_malformed_content_hash_header_is_a_400_and_keeps_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), b"keep").unwrap();
+    let base = spawn(state_for(
+        fs_vault("v", dir.path().to_path_buf()),
+        false,
+        Auth::None,
+    ))
+    .await;
+    let response = reqwest::Client::new()
+        .put(format!("{base}{VAULT_PREFIX}/v/send/a.txt"))
+        .header(nimbus_vault::CONTENT_HASH_HEADER, "nope")
+        .body("new")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn send_clears_a_stale_hash_without_the_header_and_applies_a_valid_one() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), b"keep").unwrap();
+    let sent_hashes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let origin = RecordingHashOrigin {
+        inner: OriginFileSystem::new(dir.path().to_path_buf()),
+        sent_hashes: sent_hashes.clone(),
+    };
+    let vault = Vault::from_parts("v".to_string(), Arc::new(origin), ObjectId::from("")).unwrap();
+    let base = spawn(state_for(vault, false, Auth::None)).await;
+    let client = reqwest::Client::new();
+    let url = format!("{base}{VAULT_PREFIX}/v/send/a.txt");
+
+    // The fetched object carries the old hash from fs, but a send without the header clears it.
+    let response = client.put(&url).body("next").send().await.unwrap();
+    assert_eq!(response.status(), 200);
+
+    let new_hash = nimbus_vault::content_hash::sha256_hex(b"later");
+    let response = client
+        .put(&url)
+        .header(
+            nimbus_vault::CONTENT_HASH_HEADER,
+            new_hash.to_ascii_uppercase(),
+        )
+        .body("later")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    let seen = sent_hashes.lock().unwrap().clone();
+    assert_eq!(seen, vec![None, Some(new_hash)]);
+}
+
+#[tokio::test]
+async fn http_push_round_trips_content_hash_and_is_idempotent() {
+    let local_dir = tempfile::tempdir().unwrap();
+    let served_dir = tempfile::tempdir().unwrap();
+    std::fs::write(local_dir.path().join("notes.txt"), b"hello").unwrap();
+    let base = spawn(state_for(
+        fs_vault("v", served_dir.path().to_path_buf()),
+        false,
+        Auth::None,
+    ))
+    .await;
+    let remote = origin_for(&base, "v");
+    let local = fs_vault("local", local_dir.path().to_path_buf());
+    let root = ObjectId::from("");
+
+    local.push(&root, &remote).await.unwrap();
+    let expected = nimbus_vault::content_hash::sha256_hex(b"hello");
+    let got = remote.get(&ObjectId::from("notes.txt")).await.unwrap();
+    assert_eq!(
+        got.get_meta().unwrap().content_hash.as_deref(),
+        Some(expected.as_str())
+    );
+    let second = local.push(&root, &remote).await.unwrap();
+    assert!(second.copied.is_empty(), "{second:?}");
+    assert_eq!(second.unchanged, 1);
+    assert!(second.conflicts.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_sync_uses_content_hash_for_mtime_only_and_same_size_same_mtime_changes() {
+    let local_dir = tempfile::tempdir().unwrap();
+    let served_dir = tempfile::tempdir().unwrap();
+    let local_path = local_dir.path().join("a.txt");
+    std::fs::write(&local_path, b"aaaa").unwrap();
+    let base = spawn(state_for(
+        fs_vault("v", served_dir.path().to_path_buf()),
+        false,
+        Auth::None,
+    ))
+    .await;
+    let remote = origin_for(&base, "v");
+    let local = fs_vault("local", local_dir.path().to_path_buf());
+    let root = ObjectId::from("");
+
+    let first = local.push(&root, &remote).await.unwrap();
+    assert_eq!(first.copied.len(), 1);
+    let original_mtime = std::fs::metadata(&local_path).unwrap().modified().unwrap();
+
+    // Same content, newer mtime: equal content hashes make it unchanged, no conflict/copy.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&local_path)
+        .unwrap()
+        .set_modified(original_mtime + std::time::Duration::from_secs(60))
+        .unwrap();
+    let second = local.push(&root, &remote).await.unwrap();
+    assert!(second.copied.is_empty(), "{second:?}");
+    assert_eq!(second.unchanged, 1);
+    assert!(second.conflicts.is_empty());
+
+    // Same size and restored mtime with different bytes: the hash differs, so it is copied.
+    std::fs::write(&local_path, b"bbbb").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&local_path)
+        .unwrap()
+        .set_modified(original_mtime)
+        .unwrap();
+    let third = local.push(&root, &remote).await.unwrap();
+    assert_eq!(third.copied.len(), 1, "{third:?}");
+    assert!(third.copied[0].as_str().ends_with("a.txt"), "{third:?}");
+    assert_eq!(
+        std::fs::read(served_dir.path().join("a.txt")).unwrap(),
+        b"bbbb"
+    );
+}

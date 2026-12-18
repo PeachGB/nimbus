@@ -4,11 +4,11 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
     thread,
     time::{Duration, Instant},
 };
+use tokio::sync::mpsc;
 
 /// The frequency at which tick events are emitted.
 const TICK_FPS: f64 = 30.0;
@@ -115,10 +115,11 @@ pub enum AppEvent {
 /// Terminal event handler.
 #[derive(Debug)]
 pub struct EventHandler {
-    /// Event sender channel.
-    sender: mpsc::Sender<Event>,
+    /// Event sender channel. A `tokio` channel so waiting for the next event yields the
+    /// runtime instead of blocking a worker thread while a background job runs.
+    sender: mpsc::UnboundedSender<Event>,
     /// Event receiver channel.
-    receiver: mpsc::Receiver<Event>,
+    receiver: mpsc::UnboundedReceiver<Event>,
     /// Set while an external child process (e.g. a spawned `$EDITOR`) has been handed the real
     /// terminal, so this handler's thread stops reading crossterm events until it's given back —
     /// otherwise the two would race each other for the same stdin.
@@ -131,7 +132,7 @@ impl EventHandler {
     // watcher), which is not something a `Default::default()` should do behind the caller's back.
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded_channel();
         let suspended = Arc::new(AtomicBool::new(false));
         let actor = EventThread::new(sender.clone(), suspended.clone());
         thread::spawn(|| actor.run());
@@ -141,6 +142,18 @@ impl EventHandler {
             sender,
             receiver,
             suspended,
+        }
+    }
+
+    /// A handler with a live channel pair but no input-reading thread, for headless tests that
+    /// need to construct an `App` without touching the terminal.
+    #[cfg(test)]
+    pub(crate) fn test_new() -> Self {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        Self {
+            sender,
+            receiver,
+            suspended: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -165,8 +178,11 @@ impl EventHandler {
     /// This function returns an error if the sender channel is disconnected. This can happen if an
     /// error occurs in the event thread. In practice, this should not happen unless there is a
     /// problem with the underlying terminal.
-    pub fn next(&self) -> color_eyre::Result<Event> {
-        Ok(self.receiver.recv()?)
+    pub async fn next(&mut self) -> color_eyre::Result<Event> {
+        self.receiver
+            .recv()
+            .await
+            .ok_or_else(|| color_eyre::eyre::eyre!("the event channel closed"))
     }
 
     /// Queue an app event to be sent to the event receiver.
@@ -200,7 +216,7 @@ impl EventHandler {
 /// what hands the shell back its prompt — and intercepting it would keep this process running
 /// with the job half-stopped, leaving the terminal owned by something that isn't listening.
 #[cfg(unix)]
-fn watch_terminal_signals(sender: mpsc::Sender<Event>, suspended: Arc<AtomicBool>) {
+fn watch_terminal_signals(sender: mpsc::UnboundedSender<Event>, suspended: Arc<AtomicBool>) {
     // Silently does nothing outside a tokio runtime — the app always builds one, and a caller
     // that doesn't (a test constructing an `EventHandler`) just goes without signal handling.
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -241,7 +257,7 @@ fn watch_terminal_signals(sender: mpsc::Sender<Event>, suspended: Arc<AtomicBool
 /// A thread that handles reading crossterm events and emitting tick events on a regular schedule.
 struct EventThread {
     /// Event sender channel.
-    sender: mpsc::Sender<Event>,
+    sender: mpsc::UnboundedSender<Event>,
     /// Mirrors [`EventHandler::suspended`]; while set, this thread neither polls nor reads
     /// crossterm events.
     suspended: Arc<AtomicBool>,
@@ -249,7 +265,7 @@ struct EventThread {
 
 impl EventThread {
     /// Constructs a new instance of [`EventThread`].
-    fn new(sender: mpsc::Sender<Event>, suspended: Arc<AtomicBool>) -> Self {
+    fn new(sender: mpsc::UnboundedSender<Event>, suspended: Arc<AtomicBool>) -> Self {
         Self { sender, suspended }
     }
 

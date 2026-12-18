@@ -1,5 +1,5 @@
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
     extract::{Path as UrlPath, State},
     http::{HeaderMap, header},
@@ -18,7 +18,12 @@ use std::{
     path::{Component, Path},
 };
 
-use crate::{auth, error::ApiError, state::AppState};
+use crate::{
+    auth::{self, Identity},
+    error::ApiError,
+    job::JobStatus,
+    state::AppState,
+};
 
 pub const VAULT_PREFIX: &str = "/v";
 
@@ -40,6 +45,7 @@ pub fn router(state: AppState) -> Router {
     }
 
     vaults
+        .route("/jobs", get(jobs))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::authenticate,
@@ -52,31 +58,54 @@ async fn health() -> &'static str {
     "ok"
 }
 
-async fn index(State(state): State<AppState>) -> Json<Vec<String>> {
-    Json(state.vault_names())
+/// Snapshot of the configured jobs `identity` may see, in config order: with `[access]`, jobs
+/// for vaults the caller isn't granted are omitted, while the scheduler keeps running every
+/// configured job. Sits behind the same auth layer as `/v`; only `/health` is public. The JSON
+/// shape is documented on [`crate::job::JobStatus`].
+async fn jobs(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+) -> Json<Vec<JobStatus>> {
+    let jobs = state
+        .jobs()
+        .snapshot()
+        .into_iter()
+        .filter(|job| state.may_see_vault(&identity.name, &job.vault))
+        .collect();
+    Json(jobs)
+}
+
+async fn index(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+) -> Json<Vec<String>> {
+    Json(state.vault_names_for(&identity.name))
 }
 
 async fn list(
     State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
     UrlPath(params): UrlPath<HashMap<String, String>>,
 ) -> Result<Json<Vec<Object>>, ApiError> {
-    let (vault, id) = target(&state, &params)?;
+    let (vault, id) = target(&state, &identity, &params)?;
     Ok(Json(vault.get_origin().list(&id).await?))
 }
 
 async fn get_object(
     State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
     UrlPath(params): UrlPath<HashMap<String, String>>,
 ) -> Result<Json<Object>, ApiError> {
-    let (vault, id) = target(&state, &params)?;
+    let (vault, id) = target(&state, &identity, &params)?;
     Ok(Json(vault.get_origin().get(&id).await?))
 }
 
 async fn fetch(
     State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
     UrlPath(params): UrlPath<HashMap<String, String>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let (vault, id) = target(&state, &params)?;
+    let (vault, id) = target(&state, &identity, &params)?;
     let stream = vault.get_origin().fetch(&id).await?;
     Ok((
         [(header::CONTENT_TYPE, "application/octet-stream")],
@@ -86,11 +115,12 @@ async fn fetch(
 
 async fn put_object(
     State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
     UrlPath(params): UrlPath<HashMap<String, String>>,
     Json(mut object): Json<Object>,
 ) -> Result<Json<Object>, ApiError> {
     state.ensure_writable()?;
-    let (vault, destination) = target(&state, &params)?;
+    let (vault, destination) = target(&state, &identity, &params)?;
     // `target` vets the id in the URL; the name in the body is the other half of where the
     // object lands, and a `../x` there would put it outside the vault.
     nimbus_vault::object::validate_name(&object.get_name())
@@ -102,21 +132,25 @@ async fn put_object(
 
 async fn send(
     State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
     UrlPath(params): UrlPath<HashMap<String, String>>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<(), ApiError> {
     state.ensure_writable()?;
-    let (vault, id) = target(&state, &params)?;
+    let (vault, id) = target(&state, &identity, &params)?;
     let origin = vault.get_origin();
 
     // The stored object takes the time the client sent (its source's), or the current time
     // when there is none. Leaving the metadata `get` returned would re-stamp the file with
-    // its own old time.
+    // its own old time. Likewise the content hash is replaced (or cleared when the client
+    // sent none), so an old hash can never stick to newly written bytes.
     let modified = modified_header(&headers)?;
+    let content_hash = content_hash_header(&headers)?;
     let mut object = origin.get(&id).await?;
     if let Some(mut meta) = object.get_meta() {
         meta.modified = modified;
+        meta.content_hash = content_hash;
         object.set_meta(meta);
     }
     let payload = body
@@ -150,6 +184,26 @@ pub fn modified_header(
         })
 }
 
+/// The optional `x-nimbus-content-hash` header of a `send`: the SHA-256 the client says the
+/// payload has. `Ok(None)` when absent; a value that isn't 64 hexadecimal characters is a
+/// [`ApiError::BadRequest`]. A valid value is returned normalized to lowercase.
+pub fn content_hash_header(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let Some(value) = headers.get(nimbus_vault::CONTENT_HASH_HEADER) else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .ok()
+        .and_then(nimbus_vault::content_hash::normalize)
+        .map(Some)
+        .ok_or_else(|| {
+            ApiError::BadRequest(format!(
+                "{} must be a 64-character hex SHA-256",
+                nimbus_vault::CONTENT_HASH_HEADER
+            ))
+        })
+}
+
 /// Body of `POST .../rename/{id}`: where to move the object, and under what name.
 #[derive(serde::Deserialize)]
 struct RenameRequest {
@@ -164,11 +218,12 @@ struct RenameRequest {
 /// copy-then-delete.
 async fn rename_object(
     State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
     UrlPath(params): UrlPath<HashMap<String, String>>,
     Json(request): Json<RenameRequest>,
 ) -> Result<Json<Object>, ApiError> {
     state.ensure_writable()?;
-    let (vault, id) = target(&state, &params)?;
+    let (vault, id) = target(&state, &identity, &params)?;
     let destination = match request.destination.as_str() {
         "" | "/" => vault.get_id(),
         raw => object_id(raw)?,
@@ -185,22 +240,24 @@ async fn rename_object(
 
 async fn delete_object(
     State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
     UrlPath(params): UrlPath<HashMap<String, String>>,
 ) -> Result<(), ApiError> {
     state.ensure_writable()?;
-    let (vault, id) = target(&state, &params)?;
+    let (vault, id) = target(&state, &identity, &params)?;
     vault.get_origin().delete(&id).await?;
     Ok(())
 }
 
 fn target<'a>(
     state: &'a AppState,
+    identity: &Identity,
     params: &HashMap<String, String>,
 ) -> Result<(&'a Vault, ObjectId), ApiError> {
     let name = params
         .get("vault")
         .ok_or_else(|| ApiError::InvalidId("no vault in the request path".to_string()))?;
-    let vault = state.vault(name)?;
+    let vault = state.vault_for(&identity.name, name)?;
 
     let id = match params.get("id").map(String::as_str) {
         None | Some("") | Some("/") => vault.get_id(),

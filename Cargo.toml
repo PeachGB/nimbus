@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/cli", "crates/core", "crates/daemon", "crates/tui", "crates/vault","crates/creator"]
+members = ["crates/cli", "crates/core", "crates/daemon", "crates/tui", "crates/vault","crates/creator", "crates/gui"]
 
 [workspace.package]
 version = "0.3.0"
@@ -9,7 +9,6 @@ rust-version = "1.88"
 authors = ["PeachGB <arianmateos@gmail.com>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/PeachGB/nimbus"
-homepage = "https://github.com/PeachGB/nimbus"
 
 [workspace.dependencies]
 thiserror = "2.0.18"
@@ -17,6 +16,8 @@ futures = "0.3.32"
 tokio = { version = "1.32.0", features = ["full"] }
 tokio-util = {version = "0.7.18", features =["io"]}
 chrono = {version = "0.4.45",features = ["serde"]}
+# 5-field cron schedules for nimbus-daemon's `[[jobs]]` (MIT, MSRV 1.85, uses chrono).
+croner = "5.0.2"
 async-trait = "0.1.89"
 serde = {version = "1.0.228", features = ["derive"]}
 serde_json = {version = "1.0.150"}
@@ -44,6 +45,28 @@ sha2 = "0.10"
 ring = "0.17"
 zeroize = "1"
 base64 = "0.22"
+# nimbus-gui: gpui, the GPU UI framework Zed is built on, with GPUI Kit's gpui-component (styled
+# components and the docking layout) and gpui-base (the unstyled behaviour under them), all
+# Apache-2.0 (Zed's own `workspace` and `ui` crates are GPL and must never be added). Pinned
+# exactly: gpui is pre-1.0 and breaks its API between releases, gpui-component itself pins
+# gpui to =0.3.0, and the four have to move together. gpui tracks the latest stable Rust, which
+# is why nimbus-gui alone declares a newer rust-version. None of them pulls in rustls or another
+# TLS provider.
+gpui = "=0.3.0"
+# The platform backends: Wayland and X11 on Linux (wgpu over Vulkan or GL, with software GL
+# accepted where there's no GPU), Metal on macOS, Direct3D 11 on Windows. Defaults are off to
+# drop the web backend's threading; `runtime_shaders` compiles the Metal shaders when the app
+# starts rather than at build time, so building on macOS doesn't need Xcode's separately
+# downloaded Metal toolchain. It does nothing on the other platforms.
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+gpui-component = "=1.0.0"
+gpui-base = "=1.0.0"
+# The icon files gpui-component's own controls draw (close buttons, menu checkmarks, chevrons),
+# embedded in the binary; nimbus-gui's icons are served alongside them.
+gpui-kit-assets = "=1.0.0"
+# nimbus-gui's file and folder pickers: the platform's own dialogs (the XDG desktop portal on
+# Linux, so no GTK is linked; the system panels on macOS and Windows).
+rfd = "0.17"
 
 [profile.release]
 codegen-units = 1

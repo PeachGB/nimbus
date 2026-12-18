@@ -40,11 +40,20 @@ async fn read(origin: &dyn Origin, id: &ObjectId) -> VaultResult<Vec<u8>> {
     Ok(parts.concat())
 }
 
-/// Every regular file under `dir`, recursively.
+/// Every vault file under `dir`, recursively, ignoring the fs origin's hidden
+/// `.nimbus-hash.*` content-hash sidecar cache.
 fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
+        let entry = entry.unwrap();
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".nimbus-hash.")
+        {
+            continue;
+        }
+        let path = entry.path();
         if path.is_dir() {
             out.extend(files_under(&path));
         } else {
@@ -352,6 +361,7 @@ fn names_in(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with(".nimbus-hash."))
         .collect();
     names.sort();
     names
@@ -813,4 +823,74 @@ async fn the_marker_is_refused_however_a_filesystem_might_spell_it() {
     );
     let again = crypt_over(dir.path(), key(1));
     assert_eq!(again.list(&ObjectId::from(ROOT_ID)).await.unwrap().len(), 1);
+}
+
+// --- content hashes never pass through as plaintext hashes ---
+
+#[tokio::test]
+async fn get_list_put_and_rename_never_expose_a_ciphertext_content_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = crypt_over(dir.path(), key(1));
+    let stored = write(&origin, "secret.txt", b"plaintext bytes").await;
+
+    // The inner origin hashes the stored ciphertext bytes; crypt must strip that hash.
+    let inner = OriginFileSystem::new(dir.path().to_path_buf());
+    let inner_got = inner.get(&stored.get_id()).await.unwrap();
+    assert!(
+        inner_got.get_meta().unwrap().content_hash.is_some(),
+        "inner fs should expose its ciphertext hash"
+    );
+    assert_eq!(stored.get_meta().unwrap().content_hash, None);
+
+    let got = origin.get(&stored.get_id()).await.unwrap();
+    assert_eq!(got.get_meta().unwrap().content_hash, None);
+    let listed = origin.list(&ObjectId::from(ROOT_ID)).await.unwrap();
+    let entry = listed
+        .iter()
+        .find(|o| o.get_name() == "secret.txt")
+        .unwrap();
+    assert_eq!(entry.get_meta().unwrap().content_hash, None);
+
+    let mut fresh = leaf("fresh.txt");
+    let put = origin
+        .put(&mut fresh, &ObjectId::from(ROOT_ID))
+        .await
+        .unwrap();
+    assert_eq!(put.get_meta().unwrap().content_hash, None);
+
+    let renamed = origin
+        .rename(&stored.get_id(), &ObjectId::from(ROOT_ID), "renamed.txt")
+        .await
+        .unwrap();
+    assert_eq!(renamed.get_meta().unwrap().content_hash, None);
+
+    // Sending metadata that carries a plaintext hash must not persist it in the inner origin.
+    let mut with_hash = Metadata::new();
+    with_hash.set_content_hash(crate::content_hash::sha256_hex(b"plaintext bytes"));
+    let mut object = stored.clone();
+    object.set_meta(with_hash);
+    origin
+        .send(&object, bytes_stream(b"plaintext bytes"))
+        .await
+        .unwrap();
+    let inner_after = OriginFileSystem::new(dir.path().to_path_buf());
+    let inner_got = inner_after
+        .get(&ObjectId::from("renamed.txt"))
+        .await
+        .unwrap();
+    // The inner hash, if any, describes the ciphertext (or is absent), never the plaintext hash.
+    assert_ne!(
+        inner_got.get_meta().unwrap().content_hash.as_deref(),
+        Some(crate::content_hash::sha256_hex(b"plaintext bytes").as_str())
+    );
+    assert_eq!(
+        origin
+            .get(&ObjectId::from("renamed.txt"))
+            .await
+            .unwrap()
+            .get_meta()
+            .unwrap()
+            .content_hash,
+        None
+    );
 }

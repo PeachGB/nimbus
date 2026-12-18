@@ -105,8 +105,28 @@ impl From<ObjectId> for String {
     }
 }
 
-/// Free-form metadata attached to an `Object`, used e.g. by `Object::changed` to detect drift
-/// between a local and remote copy.
+/// The [`Metadata::extra`] key an origin sets to `"true"` when the object it describes is a
+/// symbolic link, so callers can tell a link apart from the entry it points at even when `get`
+/// follows the link to report its target's kind and size.
+///
+/// `OriginFileSystem` sets it for every link, whether or not `get` followed it. A move's source
+/// removal checks it and deletes a link as a single entry instead of walking through it, because
+/// deleting through an in-root link would remove files outside the moved tree that the link
+/// merely points at. Origins that don't set the key are unaffected: its absence means "not known
+/// to be a link".
+///
+/// The key describes the local directory entry, not the object's content: [`Object::compare`]
+/// ignores it when falling back to metadata (so pushing an fs vault with a link to an origin
+/// that doesn't report the key, such as `crypt`, still sees the file as unchanged), and copies
+/// clear it before writing metadata to a destination.
+pub const META_SYMLINK: &str = "symlink";
+
+/// Free-form metadata attached to an `Object`, used e.g. by `Object::changed` and
+/// `Object::compare` to detect drift between a local and remote copy.
+///
+/// `content_hash` is an optional SHA-256 of the payload, in 64 lowercase hex characters (see
+/// [`crate::content_hash`]). It is part of metadata equality and hashing like every other field,
+/// but `Object::compare` gives two equal hashes priority over differing timestamps and sizes.
 ///
 /// # Examples
 ///
@@ -116,10 +136,12 @@ impl From<ObjectId> for String {
 /// let mut meta = Metadata::new();
 /// meta.set_size(1024)
 ///     .set_content_type("text/plain".to_string())
+///     .set_content_hash("ab".repeat(32))
 ///     .add_extra("checksum".to_string(), "abc123".to_string());
 ///
 /// assert_eq!(meta.size, Some(1024));
 /// assert_eq!(meta.content_type.as_deref(), Some("text/plain"));
+/// assert_eq!(meta.content_hash, Some("ab".repeat(32)));
 /// assert_eq!(meta.extra.get("checksum").map(String::as_str), Some("abc123"));
 /// ```
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -130,6 +152,10 @@ pub struct Metadata {
     pub content_type: Option<String>,
     /// Last-modified timestamp, if known.
     pub modified: Option<DateTime<Utc>>,
+    /// SHA-256 of the payload in 64 lowercase hex characters, if known. Omitted from serialized
+    /// JSON when absent so older JSON and fixtures without it keep working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
     /// Free-form, origin-specific key/value pairs not covered by the fields above.
     pub extra: HashMap<String, String>,
 }
@@ -140,6 +166,7 @@ impl Metadata {
             size: None,
             content_type: None,
             modified: None,
+            content_hash: None,
             extra: HashMap::new(),
         }
     }
@@ -158,16 +185,92 @@ impl Metadata {
         self.modified = Some(dt);
         self
     }
+    /// Sets `content_hash` (SHA-256, lowercase hex) and returns `self` for chaining.
+    pub fn set_content_hash(&mut self, hash: String) -> &mut Self {
+        self.content_hash = Some(hash);
+        self
+    }
+    /// Clears `content_hash` and returns `self` for chaining.
+    pub fn clear_content_hash(&mut self) -> &mut Self {
+        self.content_hash = None;
+        self
+    }
+    /// Removes the [`META_SYMLINK`] marker from `extra` and returns `self` for chaining.
+    ///
+    /// The marker describes the source origin's local directory entry, not the object's payload,
+    /// so a copy clears it before writing the metadata to another origin. [`Object::compare`]
+    /// also ignores it, so a synced file doesn't look changed merely because one side carries it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use nimbus_vault::object::{META_SYMLINK, Metadata};
+    ///
+    /// let mut meta = Metadata::new();
+    /// meta.add_extra(META_SYMLINK.to_string(), "true".to_string());
+    /// meta.clear_symlink_marker();
+    /// assert!(!meta.extra.contains_key(META_SYMLINK));
+    /// ```
+    pub fn clear_symlink_marker(&mut self) -> &mut Self {
+        self.extra.remove(META_SYMLINK);
+        self
+    }
     /// Inserts a key/value pair into `extra` and returns `self` for chaining.
     pub fn add_extra(&mut self, key: String, val: String) -> &mut Self {
         self.extra.insert(key, val);
         self
     }
-    /// Hashes all fields (with `extra` sorted by key for stable ordering) for equality checks.
+    /// Hashes all **metadata** fields (with `extra` sorted by key for stable ordering) for
+    /// equality checks.
+    ///
+    /// Despite the name, this is a hash of the metadata, not of the object's contents. For the
+    /// payload's SHA-256, read [`Metadata::content_hash`] (see [`crate::content_hash`]). The
+    /// metadata hash includes `content_hash` when present, so two objects whose content hashes
+    /// differ also have different metadata hashes.
     pub fn hash_value(&self) -> u64 {
         let mut h = DefaultHasher::new();
         self.hash(&mut h);
         h.finish()
+    }
+
+    /// Whether two metadata snapshots agree wherever both carry a value: `size`, `modified`
+    /// and `content_hash` are each compared only when both sides have one. A field absent on
+    /// either side is treated as unknown, not as a difference.
+    ///
+    /// [`Object::refreshed`] uses this to decide whether a later `get` can safely fill fields
+    /// it omitted from an earlier `list` without mixing the listing's stale timestamp with
+    /// fresh bytes. Source-removal checks also use it to decide a leaf is still the one
+    /// that was copied when an origin omits a field on one of the two reads.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use chrono::{TimeZone, Utc};
+    /// use nimbus_vault::object::Metadata;
+    ///
+    /// let mut listed = Metadata::new();
+    /// listed.set_size(5).set_modified(Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap());
+    /// let mut fresh = Metadata::new();
+    /// fresh.set_size(5); // `get` left the modification time out
+    /// assert!(listed.agrees_with(&fresh));
+    ///
+    /// fresh.set_size(6);
+    /// assert!(!listed.agrees_with(&fresh));
+    /// ```
+    pub fn agrees_with(&self, other: &Metadata) -> bool {
+        let size_same = match (self.size, other.size) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        let modified_same = match (self.modified, other.modified) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        let hash_same = match (self.content_hash.as_deref(), other.content_hash.as_deref()) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        size_same && modified_same && hash_same
     }
 }
 impl Hash for Metadata {
@@ -175,6 +278,7 @@ impl Hash for Metadata {
         self.size.hash(state);
         self.content_type.hash(state);
         self.modified.hash(state);
+        self.content_hash.hash(state);
         let mut entries: Vec<_> = self.extra.iter().collect();
         entries.sort_by_key(|(k, _)| k.to_string());
         entries.hash(state);
@@ -416,6 +520,11 @@ impl Object {
     /// Compares metadata hashes to detect whether `remote` diverges from `self`.
     /// Returns `false` for objects with no metadata (e.g. `Root`).
     ///
+    /// This hashes **all** metadata fields, including [`Metadata::content_hash`], so a content
+    /// hash present on only one side is a difference. It is a directionless drift check, not a
+    /// sync decision: [`Self::compare`] gives equal content hashes priority over timestamps and
+    /// ignores the optional hash field when either side lacks one. Sync uses `compare`.
+    ///
     /// # Examples
     ///
     /// ```
@@ -456,6 +565,130 @@ impl Object {
         self
     }
 
+    /// Combines this object from an earlier listing with `fresh`, read later from the same
+    /// origin, for a copy or sync that lists a tree before fetching its files. A file can be
+    /// edited after that listing and before its turn; copying new bytes with the listing's old
+    /// metadata (especially its content hash or modification time) would mis-stamp the copy
+    /// and make later syncs see it as changed or newer. The later `get` supplies current
+    /// metadata, while the listing still owns the name and id the transfer is placing.
+    ///
+    /// - Two leaves keep the listed name and id and take `fresh` metadata. When they agree
+    ///   ([`Metadata::agrees_with`], which compares each field only when both sides carry it),
+    ///   fields missing from `fresh` (`size`, `content_type`, `modified` and missing `extra` keys
+    ///   other than [`META_SYMLINK`]) are filled from the listing: some origins, such as a
+    ///   command origin's `get_cmd`, report less from `get` than from `list`, and dropping the
+    ///   modification time would make every later sync recopy the file. A listed `content_hash`
+    ///   is never filled in, since `get` didn't confirm it: an origin that verifies uploads would
+    ///   refuse new bytes sent under a stale hash, while a missing one only costs a comparison.
+    ///   The `META_SYMLINK` marker is never filled from the listing because it describes the
+    ///   source's local directory entry, not the copy. When the metadata disagrees, the fresh
+    ///   metadata is used alone, so the old time isn't stamped on the new bytes. That needs a
+    ///   field both reads carry: if `get` reports only a size, an edit that kept the size can't
+    ///   be seen and the copy keeps the listed modification time.
+    /// - Any other kind combination returns `fresh` under this object's listed name, so a
+    ///   caller can see that a listed file became a folder (or the reverse).
+    ///
+    /// # Examples
+    ///
+    /// A changed file keeps its listed name and id but takes the fresh size and content hash:
+    ///
+    /// ```
+    /// use nimbus_vault::object::{Metadata, Object, ObjectId};
+    ///
+    /// let leaf = |size: u64, hash: &str| {
+    ///     let mut meta = Metadata::new();
+    ///     meta.set_size(size).set_content_hash(hash.to_string());
+    ///     Object::Leaf {
+    ///         name: "note.txt".into(),
+    ///         id: ObjectId::from("docs/note.txt"),
+    ///         meta,
+    ///     }
+    /// };
+    /// let listed = leaf(4, &"aa".repeat(32));
+    /// let fresh = Object::Leaf {
+    ///     name: "renamed-in-get.txt".into(),
+    ///     id: ObjectId::from("other"),
+    ///     meta: leaf(6, &"bb".repeat(32)).get_meta().unwrap(),
+    /// };
+    ///
+    /// let refreshed = listed.refreshed(fresh);
+    /// assert_eq!(refreshed.get_name(), "note.txt");
+    /// assert_eq!(refreshed.get_id(), ObjectId::from("docs/note.txt"));
+    /// let meta = refreshed.get_meta().unwrap();
+    /// assert_eq!(meta.size, Some(6));
+    /// assert_eq!(meta.content_hash, Some("bb".repeat(32)));
+    /// ```
+    ///
+    /// A kind change returns the fresh object under the listed name:
+    ///
+    /// ```
+    /// use nimbus_vault::object::{Metadata, Object, ObjectId};
+    ///
+    /// let listed = Object::Leaf {
+    ///     name: "notes".into(),
+    ///     id: ObjectId::from("notes"),
+    ///     meta: Metadata::new(),
+    /// };
+    /// let fresh = Object::Branch {
+    ///     name: "different".into(),
+    ///     id: ObjectId::from("notes"),
+    ///     meta: Metadata::new(),
+    ///     children: None,
+    /// };
+    /// let refreshed = listed.refreshed(fresh);
+    /// assert!(matches!(refreshed, Object::Branch { .. }));
+    /// assert_eq!(refreshed.get_name(), "notes");
+    /// ```
+    pub fn refreshed(self, fresh: Object) -> Object {
+        match (self, fresh) {
+            (
+                Object::Leaf {
+                    name,
+                    id,
+                    meta: listed,
+                },
+                Object::Leaf {
+                    meta: mut current, ..
+                },
+            ) => {
+                if listed.agrees_with(&current) {
+                    if current.size.is_none() {
+                        current.size = listed.size;
+                    }
+                    if current.content_type.is_none() {
+                        current.content_type = listed.content_type;
+                    }
+                    if current.modified.is_none() {
+                        current.modified = listed.modified;
+                    }
+                    for (key, value) in listed.extra {
+                        if key != META_SYMLINK && !current.extra.contains_key(&key) {
+                            current.extra.insert(key, value);
+                        }
+                    }
+                }
+                Object::Leaf {
+                    name,
+                    id,
+                    meta: current,
+                }
+            }
+            (listed, mut fresh) => {
+                fresh.with_name(listed.get_name());
+                fresh
+            }
+        }
+    }
+
+    /// Removes the [`META_SYMLINK`] marker from this object's metadata, if any, and returns
+    /// `self` for chaining. A no-op for `Object::Root`, which has no metadata.
+    pub fn clear_symlink_marker(&mut self) -> &mut Self {
+        if let Object::Leaf { meta, .. } | Object::Branch { meta, .. } = self {
+            meta.clear_symlink_marker();
+        }
+        self
+    }
+
     /// Decides what syncing `self` (the source) onto `dest` should do. Unlike
     /// [`Self::changed`], this knows which side is newer, so a sync never overwrites a
     /// destination that was edited after the source.
@@ -463,10 +696,21 @@ impl Object {
     /// - A file and a directory with the same id are a [`SyncDecision::KindMismatch`].
     /// - Two directories are always [`SyncDecision::Same`]: a directory has no content of its
     ///   own, and its children are compared one by one.
-    /// - Two files with identical metadata are `Same`. Otherwise, when both carry a
-    ///   modification time, the later one wins: [`SyncDecision::SourceNewer`] or
-    ///   [`SyncDecision::DestNewer`]. Anything else (a missing time, equal times with
-    ///   different sizes) is [`SyncDecision::Unknown`], which a sync treats as "copy".
+    /// - For two files that both carry a content hash ([`Metadata::content_hash`]):
+    ///   - equal hashes are `Same`, regardless of differing timestamps, sizes, content types or
+    ///     `extra` values;
+    ///   - different hashes are **not** `Same`; the comparison falls through to the
+    ///     modification times below, so content changed under an unchanged size and timestamp
+    ///     is still copied (or reported as a conflict if the destination is newer).
+    /// - Otherwise (one or both sides lack a content hash), the previous metadata-only rule
+    ///   applies: two files whose other metadata fields (size, content type, modification time
+    ///   and `extra`, ignoring [`META_SYMLINK`] because it describes the local entry rather than
+    ///   the content) match are `Same`. An origin that strips content hashes, such as `crypt`,
+    ///   still compares equal to a hash-bearing source when the rest of the metadata matches.
+    ///   If the metadata differs, when both carry a modification time, the later one wins:
+    ///   [`SyncDecision::SourceNewer`] or [`SyncDecision::DestNewer`]. Anything else (a missing
+    ///   time, equal times with different metadata) is [`SyncDecision::Unknown`], which a sync
+    ///   treats as "copy".
     ///
     /// # Examples
     ///
@@ -482,6 +726,25 @@ impl Object {
     /// assert_eq!(file(9).compare(&file(9)), SyncDecision::Same);
     /// assert_eq!(file(10).compare(&file(9)), SyncDecision::SourceNewer);
     /// assert_eq!(file(9).compare(&file(10)), SyncDecision::DestNewer);
+    ///
+    /// // Equal content hashes mean the same file even when timestamps differ.
+    /// let hashed = |hour, hash: &str| {
+    ///     let mut object = file(hour);
+    ///     let mut meta = object.get_meta().unwrap();
+    ///     meta.set_content_hash(hash.to_string());
+    ///     object.set_meta(meta);
+    ///     object
+    /// };
+    /// let same_content = "ab".repeat(32);
+    /// let other_content = "cd".repeat(32);
+    /// assert_eq!(
+    ///     hashed(10, &same_content).compare(&hashed(9, &same_content)),
+    ///     SyncDecision::Same
+    /// );
+    /// assert_eq!(
+    ///     hashed(10, &other_content).compare(&hashed(9, &same_content)),
+    ///     SyncDecision::SourceNewer
+    /// );
     /// ```
     pub fn compare(&self, dest: &Object) -> SyncDecision {
         let is_leaf = |o: &Object| matches!(o, Object::Leaf { .. });
@@ -493,8 +756,22 @@ impl Object {
         let (Some(src), Some(dst)) = (self.get_meta(), dest.get_meta()) else {
             return SyncDecision::Unknown;
         };
-        if src.hash_value() == dst.hash_value() {
-            return SyncDecision::Same;
+        match (&src.content_hash, &dst.content_hash) {
+            // Both sides know the payload hash: that is authoritative for equality.
+            (Some(source), Some(destination)) if source == destination => {
+                return SyncDecision::Same;
+            }
+            // Both hashes differ: never treat metadata equality as "same", and fall through to
+            // the timestamps below. That catches an edit that kept size and mtime.
+            (Some(_), Some(_)) => {}
+            // Either side lacks a content hash: use the previous rule, comparing metadata as it
+            // was before the optional content-hash field existed. Comparing hash_value() here
+            // would make one-sided presence of the field itself look like changed metadata.
+            _ => {
+                if metadata_eq_without_content_hash(&src, &dst) {
+                    return SyncDecision::Same;
+                }
+            }
         }
         match (src.modified, dst.modified) {
             (Some(s), Some(d)) if s > d => SyncDecision::SourceNewer,
@@ -502,6 +779,30 @@ impl Object {
             _ => SyncDecision::Unknown,
         }
     }
+}
+
+/// Metadata equality as it behaved before the optional [`Metadata::content_hash`] field
+/// existed: size, content type, modification time and `extra` (the fields [`Metadata::hash_value`]
+/// hashes besides `content_hash`), excluding [`META_SYMLINK`] since it describes the source's
+/// local directory entry and destinations may not report it. Used by [`Object::compare`]'s
+/// fallback when either side lacks a content hash.
+fn metadata_eq_without_content_hash(a: &Metadata, b: &Metadata) -> bool {
+    a.size == b.size
+        && a.content_type == b.content_type
+        && a.modified == b.modified
+        && extra_eq_ignoring_symlink(&a.extra, &b.extra)
+}
+
+/// Compares two `Metadata::extra` maps without allocating, ignoring [`META_SYMLINK`] on either
+/// side. The maps only have to agree once that key is removed.
+fn extra_eq_ignoring_symlink(a: &HashMap<String, String>, b: &HashMap<String, String>) -> bool {
+    fn comparable_len(extra: &HashMap<String, String>) -> usize {
+        extra.len() - usize::from(extra.contains_key(META_SYMLINK))
+    }
+    comparable_len(a) == comparable_len(b)
+        && a.iter()
+            .filter(|(key, _)| key.as_str() != META_SYMLINK)
+            .all(|(key, value)| b.get(key) == Some(value))
 }
 
 /// The outcome of [`Object::compare`]: what syncing a source object onto its destination

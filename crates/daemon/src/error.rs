@@ -23,6 +23,9 @@ impl ErrorBody {
 #[derive(Debug)]
 pub enum ApiError {
     UnknownVault(String),
+    /// The caller's identity has no `[access]` grant for this vault. Answered with 403 and a
+    /// plain message; checked before vault existence so it doesn't reveal which names exist.
+    ForbiddenVault(String),
     InvalidId(String),
     /// Anything else malformed in the request: a name that isn't one path component, an
     /// unparseable header. Answered with 400 and the reason.
@@ -43,6 +46,10 @@ impl IntoResponse for ApiError {
             ApiError::UnknownVault(name) => {
                 (StatusCode::NOT_FOUND, format!("no vault named '{name}'"))
             }
+            ApiError::ForbiddenVault(name) => (
+                StatusCode::FORBIDDEN,
+                format!("you don't have access to vault '{name}'"),
+            ),
             ApiError::InvalidId(reason) | ApiError::BadRequest(reason) => {
                 (StatusCode::BAD_REQUEST, reason)
             }

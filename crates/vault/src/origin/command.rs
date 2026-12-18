@@ -71,6 +71,11 @@ fn render(template: &str, vars: &HashMap<String, String>) -> String {
 /// `extra_vars`; `list`/`get` expect the command's stdout to be JSON matching `Object`,
 /// `fetch`/`send` stream the payload over stdout/stdin.
 ///
+/// The `Metadata` JSON returned by `list_cmd`/`get_cmd` can carry an optional `content_hash`
+/// (SHA-256, lowercase hex), which round-trips through serde and lets sync compare contents.
+/// Command templates receive no content-hash placeholder; the commands choose whether to
+/// compute and return one.
+///
 /// # Examples
 ///
 /// ```
@@ -240,6 +245,7 @@ impl OriginCommand {
                     size,
                     content_type,
                     modified,
+                    content_hash: _,
                     extra,
                 }) = object.get_meta()
                 else {

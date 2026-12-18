@@ -19,7 +19,7 @@ fn write_vault_config(
 
             [origin_config]
             type = "fs"
-            root = "{}"
+            root = '{}'
             "#,
             fs_root.display()
         ),
@@ -89,6 +89,30 @@ async fn put_send_and_delete_delegate_to_wrapped_vault() {
         .await
         .unwrap();
     assert!(!fs_root.join("root/new.txt").exists());
+}
+
+#[tokio::test]
+async fn origin_get_is_fresh_and_sees_an_edit_made_after_the_wrapped_vault_cached_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fs_root = tmp.path().join("data");
+    tokio::fs::create_dir_all(&fs_root).await.unwrap();
+    tokio::fs::write(fs_root.join("note.txt"), b"before")
+        .await
+        .unwrap();
+
+    let config_path = write_vault_config(tmp.path(), "inner", "", &fs_root);
+    let origin = OriginVault::new(Arc::new(Vault::new(config_path).unwrap()));
+    let id = ObjectId::from("note.txt");
+
+    // Populate the wrapped vault's cache through the origin, then edit on disk behind it.
+    let first = origin.get(&id).await.unwrap();
+    assert_eq!(first.get_meta().unwrap().size, Some(6));
+    tokio::fs::write(fs_root.join("note.txt"), b"a much longer edit")
+        .await
+        .unwrap();
+
+    let second = origin.get(&id).await.unwrap();
+    assert_eq!(second.get_meta().unwrap().size, Some(18));
 }
 
 #[tokio::test]

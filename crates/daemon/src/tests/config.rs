@@ -112,7 +112,9 @@ fn the_token_flag_replaces_the_configured_auth() {
     let config = Config::merge(file, &args, &config_path()).unwrap();
 
     match config.auth {
-        AuthConfig::Bearer { token, token_file } => {
+        AuthConfig::Bearer {
+            token, token_file, ..
+        } => {
             assert_eq!(token.as_ref().map(Secret::expose), Some("from-flag"));
             assert_eq!(token_file, None);
         }
@@ -239,9 +241,13 @@ fn an_existing_config_file_is_left_alone() {
 fn resolve_reads_the_file_and_then_applies_the_flags() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("daemon_config.toml");
+    let vaults = std::path::absolute("/from/file").unwrap();
     std::fs::write(
         &path,
-        "vaults_path = \"/from/file\"\nbind = \"127.0.0.1:1111\"\n",
+        format!(
+            "vaults_path = '{}'\nbind = \"127.0.0.1:1111\"\n",
+            vaults.display()
+        ),
     )
     .unwrap();
 
@@ -253,7 +259,7 @@ fn resolve_reads_the_file_and_then_applies_the_flags() {
 
     let config = Config::resolve(&args).unwrap();
 
-    assert_eq!(config.vaults_path, PathBuf::from("/from/file"));
+    assert_eq!(config.vaults_path, vaults);
     assert_eq!(config.bind, "127.0.0.1:2222".parse().unwrap());
 }
 
@@ -313,27 +319,33 @@ fn config_with(bind: &str, auth: AuthConfig) -> Config {
         auth,
         tls: None,
         allow_insecure_http: false,
+        access: None,
+        jobs: Vec::new(),
     }
 }
 
 fn bearer() -> AuthConfig {
     AuthConfig::Bearer {
+        name: None,
         token: Some("s3cr3t".into()),
         token_file: None,
+        token_env: None,
     }
 }
 
 fn bearer_from_file() -> AuthConfig {
     AuthConfig::Bearer {
+        name: None,
         token: None,
         token_file: Some(PathBuf::from("/etc/nimbus/token")),
+        token_env: None,
     }
 }
 
 fn some_tls() -> TlsConfig {
     TlsConfig {
-        cert_file: PathBuf::from("/etc/nimbus/cert.pem"),
-        key_file: PathBuf::from("/etc/nimbus/key.pem"),
+        cert_file: std::path::absolute("/etc/nimbus/cert.pem").unwrap(),
+        key_file: std::path::absolute("/etc/nimbus/key.pem").unwrap(),
     }
 }
 
@@ -389,6 +401,7 @@ fn the_tls_table_round_trips_through_the_config_file() {
     let file = FileConfig {
         vaults_path: Some(PathBuf::from("/vaults")),
         allow_insecure_http: Some(true),
+        access: None,
         tls: Some(some_tls()),
         ..FileConfig::default()
     };
@@ -431,6 +444,8 @@ fn tls_cert_without_tls_key_is_an_error() {
 
 #[test]
 fn tls_flags_win_over_the_tls_table() {
+    let config_path = std::path::absolute("/nonexistent/daemon_config.toml").unwrap();
+    let vaults = std::path::absolute("/vaults").unwrap();
     let parsed = Args::try_parse_from([
         "nimbus-daemon",
         "--tls-cert",
@@ -440,11 +455,11 @@ fn tls_flags_win_over_the_tls_table() {
     ])
     .unwrap();
     let file = FileConfig {
-        vaults_path: Some(PathBuf::from("/vaults")),
+        vaults_path: Some(vaults.clone()),
         tls: Some(some_tls()),
         ..FileConfig::default()
     };
-    let config = Config::merge(file, &parsed, &config_path()).unwrap();
+    let config = Config::merge(file, &parsed, &config_path).unwrap();
     assert_eq!(
         config.tls,
         Some(TlsConfig {
@@ -454,11 +469,11 @@ fn tls_flags_win_over_the_tls_table() {
     );
 
     let from_file = FileConfig {
-        vaults_path: Some(PathBuf::from("/vaults")),
+        vaults_path: Some(vaults),
         tls: Some(some_tls()),
         ..FileConfig::default()
     };
-    let config = Config::merge(from_file, &args(), &config_path()).unwrap();
+    let config = Config::merge(from_file, &args(), &config_path).unwrap();
     assert_eq!(config.tls, Some(some_tls()));
 }
 
@@ -467,6 +482,7 @@ fn allow_insecure_http_comes_only_from_the_file() {
     let file = FileConfig {
         vaults_path: Some(PathBuf::from("/vaults")),
         allow_insecure_http: Some(true),
+        access: None,
         ..FileConfig::default()
     };
     assert!(
@@ -490,7 +506,9 @@ fn the_auth_table_accepts_token_file() {
     let file: FileConfig = toml::from_str(raw).unwrap();
 
     match file.auth.unwrap() {
-        AuthConfig::Bearer { token, token_file } => {
+        AuthConfig::Bearer {
+            token, token_file, ..
+        } => {
             assert_eq!(token.as_ref().map(Secret::expose), None);
             assert_eq!(token_file, Some(PathBuf::from("/etc/nimbus/token")));
         }
@@ -513,7 +531,9 @@ fn token_flag_replaces_a_token_file_from_the_file() {
     let config = Config::merge(file, &args, &config_path()).unwrap();
 
     match config.auth {
-        AuthConfig::Bearer { token, token_file } => {
+        AuthConfig::Bearer {
+            token, token_file, ..
+        } => {
             assert_eq!(token.as_ref().map(Secret::expose), Some("from-flag"));
             assert_eq!(token_file, None);
         }
@@ -576,8 +596,10 @@ fn relative_paths_in_the_file_resolve_against_its_directory() {
     let file = FileConfig {
         vaults_path: Some(PathBuf::from("vaults")),
         auth: Some(AuthConfig::Bearer {
+            name: None,
             token: None,
             token_file: Some(PathBuf::from("secrets/token")),
+            token_env: None,
         }),
         tls: Some(TlsConfig {
             cert_file: PathBuf::from("tls/cert.pem"),
@@ -585,33 +607,42 @@ fn relative_paths_in_the_file_resolve_against_its_directory() {
         }),
         ..FileConfig::default()
     };
-    let config = Config::merge(file, &args(), Path::new("/etc/nimbus/daemon_config.toml")).unwrap();
+    let config_path = std::path::absolute("/etc/nimbus/daemon_config.toml").unwrap();
+    let config_dir = config_path.parent().unwrap();
+    let config = Config::merge(file, &args(), &config_path).unwrap();
 
-    assert_eq!(config.vaults_path, PathBuf::from("/etc/nimbus/vaults"));
+    assert_eq!(
+        config.vaults_path,
+        std::path::absolute("/etc/nimbus/vaults").unwrap()
+    );
     assert_eq!(
         config.tls,
         Some(TlsConfig {
-            cert_file: PathBuf::from("/etc/nimbus/tls/cert.pem"),
-            key_file: PathBuf::from("/etc/nimbus/../keys/key.pem"),
+            cert_file: std::path::absolute("/etc/nimbus/tls/cert.pem").unwrap(),
+            // resolve_against joins without normalizing, so keep the `..` component.
+            key_file: config_dir.join("../keys/key.pem"),
         })
     );
     match config.auth {
-        AuthConfig::Bearer { token_file, .. } => {
-            assert_eq!(token_file, Some(PathBuf::from("/etc/nimbus/secrets/token")))
-        }
+        AuthConfig::Bearer { token_file, .. } => assert_eq!(
+            token_file,
+            Some(std::path::absolute("/etc/nimbus/secrets/token").unwrap())
+        ),
         other => panic!("expected bearer auth, got {other:?}"),
     }
 }
 
 #[test]
 fn absolute_paths_in_the_file_are_untouched() {
+    let vaults = std::path::absolute("/srv/vaults").unwrap();
     let file = FileConfig {
-        vaults_path: Some(PathBuf::from("/srv/vaults")),
+        vaults_path: Some(vaults.clone()),
         tls: Some(some_tls()),
         ..FileConfig::default()
     };
-    let config = Config::merge(file, &args(), Path::new("/etc/nimbus/daemon_config.toml")).unwrap();
-    assert_eq!(config.vaults_path, PathBuf::from("/srv/vaults"));
+    let config_path = std::path::absolute("/etc/nimbus/daemon_config.toml").unwrap();
+    let config = Config::merge(file, &args(), &config_path).unwrap();
+    assert_eq!(config.vaults_path, vaults);
     assert_eq!(config.tls, Some(some_tls()));
 }
 
@@ -674,4 +705,481 @@ fn a_malformed_config_never_echoes_the_token() {
             "{error:#}"
         );
     }
+}
+
+// --- [[jobs]] ---
+
+fn sample_job(name: &str) -> JobConfig {
+    JobConfig {
+        name: name.to_string(),
+        vault: "photos".to_string(),
+        remote: PathBuf::from("/etc/nimbus/backup-origin.toml"),
+        direction: "push".to_string(),
+        schedule: "0 3 * * *".to_string(),
+        force: false,
+    }
+}
+
+fn config_with_jobs(jobs: Vec<JobConfig>) -> FileConfig {
+    FileConfig {
+        vaults_path: Some(PathBuf::from("/vaults")),
+        jobs,
+        ..FileConfig::default()
+    }
+}
+
+#[test]
+fn a_jobs_array_of_tables_parses_with_force_defaulting_to_false() {
+    let raw = r#"
+        vaults_path = "/srv/nimbus/vaults"
+
+        [[jobs]]
+        name = "nightly-photos"
+        vault = "photos"
+        remote = "/etc/nimbus/backup-origin.toml"
+        direction = "push"
+        schedule = "0 3 * * *"
+
+        [[jobs]]
+        name = "pull-docs"
+        vault = "docs"
+        remote = "remotes/docs.toml"
+        direction = "pull"
+        schedule = "*/15 * * * *"
+        force = true
+    "#;
+
+    let file: FileConfig = toml::from_str(raw).unwrap();
+
+    assert_eq!(file.jobs.len(), 2);
+    let nightly = &file.jobs[0];
+    assert_eq!(nightly.name, "nightly-photos");
+    assert_eq!(nightly.vault, "photos");
+    assert_eq!(
+        nightly.remote,
+        PathBuf::from("/etc/nimbus/backup-origin.toml")
+    );
+    assert_eq!(nightly.direction, "push");
+    assert_eq!(nightly.schedule, "0 3 * * *");
+    assert!(!nightly.force);
+
+    let pull = &file.jobs[1];
+    assert_eq!(pull.direction, "pull");
+    assert_eq!(pull.schedule, "*/15 * * * *");
+    assert!(pull.force);
+}
+
+#[test]
+fn a_config_file_without_jobs_has_none() {
+    let file: FileConfig = toml::from_str(r#"vaults_path = "/srv/vaults""#).unwrap();
+    assert!(file.jobs.is_empty());
+    assert!(FileConfig::initial().jobs.is_empty());
+
+    let written = toml::to_string_pretty(&FileConfig::initial()).unwrap();
+    assert!(!written.contains("jobs"), "{written}");
+}
+
+#[test]
+fn an_unknown_key_in_a_job_is_rejected() {
+    let raw = r#"
+        vaults_path = "/srv/vaults"
+
+        [[jobs]]
+        name = "nightly"
+        vault = "photos"
+        remote = "/etc/nimbus/backup-origin.toml"
+        direction = "push"
+        schedule = "0 3 * * *"
+        retries = 5
+    "#;
+    let error = nimbus_vault::parse::parse_toml::<FileConfig>(raw, Path::new("daemon_config.toml"))
+        .unwrap_err();
+    assert!(error.to_string().contains("daemon_config.toml"), "{error}");
+    assert!(error.to_string().contains("unknown field"), "{error}");
+}
+
+#[test]
+fn a_job_missing_a_required_field_names_the_field() {
+    let raw = r#"
+        vaults_path = "/srv/vaults"
+
+        [[jobs]]
+        name = "nightly"
+        remote = "/etc/nimbus/backup-origin.toml"
+        direction = "push"
+        schedule = "0 3 * * *"
+    "#;
+    let error = nimbus_vault::parse::parse_toml::<FileConfig>(raw, Path::new("daemon_config.toml"))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("missing field `vault`"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("line"), "{error}");
+}
+
+#[test]
+fn an_invalid_direction_is_rejected_naming_the_job_and_field() {
+    let mut job = sample_job("nightly");
+    job.direction = "sync".to_string();
+    let file = config_with_jobs(vec![job]);
+
+    let error = Config::merge(file, &args(), &config_path()).unwrap_err();
+
+    let message = format!("{error:#}");
+    assert!(message.contains("job 'nightly'"), "{message}");
+    assert!(message.contains("`direction`"), "{message}");
+    assert!(
+        message.contains("\"push\"") && message.contains("\"pull\""),
+        "{message}"
+    );
+}
+
+#[test]
+fn duplicate_job_names_are_rejected() {
+    let file = config_with_jobs(vec![sample_job("nightly"), sample_job("nightly")]);
+
+    let error = Config::merge(file, &args(), &config_path()).unwrap_err();
+
+    let message = error.to_string();
+    assert!(message.contains("nightly"), "{message}");
+    assert!(message.contains("unique"), "{message}");
+}
+
+#[test]
+fn an_empty_job_name_is_rejected() {
+    let file = config_with_jobs(vec![sample_job("   ")]);
+
+    let error = Config::merge(file, &args(), &config_path()).unwrap_err();
+
+    let message = error.to_string();
+    assert!(message.contains("job #1"), "{message}");
+    assert!(message.contains("`name`"), "{message}");
+}
+
+#[test]
+fn an_invalid_schedule_is_rejected_with_the_job_and_a_plain_message() {
+    let mut job = sample_job("nightly");
+    job.schedule = "61 * * * *".to_string();
+    let file = config_with_jobs(vec![job]);
+
+    let error = Config::merge(file, &args(), &config_path()).unwrap_err();
+
+    let message = format!("{error:#}");
+    assert!(message.contains("job 'nightly'"), "{message}");
+    assert!(message.contains("`schedule`"), "{message}");
+    assert!(message.contains("5-field cron schedule"), "{message}");
+    assert!(!message.contains("CronError"), "{message}");
+}
+
+#[test]
+fn a_job_with_an_empty_remote_path_is_rejected() {
+    let mut job = sample_job("nightly");
+    job.remote = PathBuf::new();
+    let file = config_with_jobs(vec![job]);
+
+    let error = Config::merge(file, &args(), &config_path()).unwrap_err();
+
+    let message = error.to_string();
+    assert!(message.contains("job 'nightly'"), "{message}");
+    assert!(message.contains("`remote`"), "{message}");
+}
+
+#[test]
+fn relative_job_remote_paths_resolve_against_the_config_directory() {
+    let mut relative = sample_job("relative");
+    relative.remote = PathBuf::from("remotes/backup.toml");
+    let mut absolute = sample_job("absolute");
+    let absolute_remote = std::path::absolute("/etc/backup.toml").unwrap();
+    absolute.remote = absolute_remote.clone();
+    let file = config_with_jobs(vec![relative, absolute]);
+
+    let config_path = std::path::absolute("/etc/nimbus/daemon_config.toml").unwrap();
+    let config = Config::merge(file, &args(), &config_path).unwrap();
+
+    assert_eq!(
+        config.jobs[0].remote,
+        std::path::absolute("/etc/nimbus/remotes/backup.toml").unwrap()
+    );
+    assert_eq!(config.jobs[1].remote, absolute_remote);
+}
+
+#[test]
+fn a_config_with_jobs_round_trips_after_the_auth_and_tls_tables() {
+    let file = FileConfig {
+        vaults_path: Some(PathBuf::from("/vaults")),
+        auth: Some(bearer()),
+        tls: Some(some_tls()),
+        jobs: vec![sample_job("nightly"), sample_job("hourly")],
+        ..FileConfig::default()
+    };
+
+    let written = toml::to_string_pretty(&file).unwrap();
+    let tls_at = written.find("[tls]").expect("tls table");
+    let jobs_at = written.find("[[jobs]]").expect("jobs table");
+    assert!(tls_at < jobs_at, "jobs must come last:\n{written}");
+
+    let read_back: FileConfig = toml::from_str(&written).unwrap();
+    assert_eq!(read_back.jobs, file.jobs);
+    assert_eq!(read_back.tls, file.tls);
+    assert!(matches!(read_back.auth, Some(AuthConfig::Bearer { .. })));
+
+    let merged = Config::merge(read_back, &args(), &config_path()).unwrap();
+    assert_eq!(merged.jobs.len(), 2);
+}
+
+#[test]
+fn an_invalid_job_field_in_a_config_file_reports_path_line_and_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon_config.toml");
+    std::fs::write(
+        &path,
+        "vaults_path = \"/srv/vaults\"\n\n[[jobs]]\nname = \"nightly\"\nvault = \"photos\"\n\
+         remote = \"/etc/backup.toml\"\ndirection = \"push\"\nschedule = \"0 3 * * *\"\n\
+         force = \"yes\"\n",
+    )
+    .unwrap();
+    let args = Args {
+        config: Some(path.clone()),
+        ..Args::default()
+    };
+
+    let error = Config::resolve(&args).unwrap_err();
+
+    let message = error.to_string();
+    assert!(message.contains(&path.display().to_string()), "{message}");
+    assert!(message.contains("line"), "{message}");
+    assert!(message.contains("column"), "{message}");
+}
+
+// --- named identities and [access] ---
+
+#[test]
+fn users_auth_and_access_tables_parse() {
+    let raw = r#"
+        vaults_path = "/srv/nimbus/vaults"
+
+        [auth]
+        type = "users"
+
+        [[auth.users]]
+        name = "alice"
+        token_file = "/etc/nimbus/alice.token"
+
+        [[auth.users]]
+        name = "bob"
+        token = "s3cr3t"
+
+        [access]
+        alice = ["photos"]
+        bob = ["photos", "shared"]
+    "#;
+
+    let file: FileConfig = toml::from_str(raw).unwrap();
+
+    match file.auth.unwrap() {
+        AuthConfig::Users { users } => {
+            assert_eq!(users.len(), 2);
+            assert_eq!(users[0].name, "alice");
+            assert_eq!(
+                users[0].token_file,
+                Some(PathBuf::from("/etc/nimbus/alice.token"))
+            );
+            assert_eq!(users[1].name, "bob");
+            assert_eq!(users[1].token.as_ref().map(Secret::expose), Some("s3cr3t"));
+        }
+        other => panic!("expected named users, got {other:?}"),
+    }
+    let access = file.access.unwrap();
+    assert_eq!(access.0["alice"], ["photos"]);
+    assert_eq!(access.0["bob"], ["photos", "shared"]);
+}
+
+#[test]
+fn a_named_bearer_table_parses_with_its_optional_name() {
+    let raw = r#"
+        vaults_path = "/srv/vaults"
+        [auth]
+        type = "bearer"
+        name = "alice"
+        token = "s3cr3t"
+    "#;
+    let file: FileConfig = toml::from_str(raw).unwrap();
+    match file.auth.unwrap() {
+        AuthConfig::Bearer { name, token, .. } => {
+            assert_eq!(name.as_deref(), Some("alice"));
+            assert_eq!(token.as_ref().map(Secret::expose), Some("s3cr3t"));
+        }
+        other => panic!("expected a bearer token, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_generated_default_config_has_no_access_list_or_named_users() {
+    let written = toml::to_string_pretty(&FileConfig::initial()).unwrap();
+    assert!(!written.contains("access"), "{written}");
+    assert!(!written.contains("users"), "{written}");
+}
+
+#[test]
+fn relative_user_token_files_resolve_against_the_config_directory() {
+    let file = FileConfig {
+        vaults_path: Some(std::path::absolute("/vaults").unwrap()),
+        auth: Some(AuthConfig::Users {
+            users: vec![crate::auth::UserTokenConfig {
+                name: "alice".to_string(),
+                token: None,
+                token_file: Some(PathBuf::from("secrets/alice.token")),
+                token_env: None,
+            }],
+        }),
+        ..FileConfig::default()
+    };
+    let config_path = std::path::absolute("/etc/nimbus/daemon_config.toml").unwrap();
+    let config = Config::merge(file, &args(), &config_path).unwrap();
+    match config.auth {
+        AuthConfig::Users { users } => assert_eq!(
+            users[0].token_file,
+            Some(std::path::absolute("/etc/nimbus/secrets/alice.token").unwrap())
+        ),
+        other => panic!("expected named users, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_access_identity_must_be_configured_in_auth() {
+    let file = FileConfig {
+        vaults_path: Some(PathBuf::from("/vaults")),
+        auth: Some(bearer()),
+        access: Some(AccessConfig(BTreeMap::from([(
+            "alice".to_string(),
+            vec!["photos".to_string()],
+        )]))),
+        ..FileConfig::default()
+    };
+    let error = Config::merge(file, &args(), &config_path()).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("identity 'alice'"), "{message}");
+    assert!(message.contains("bearer"), "{message}");
+}
+
+#[test]
+fn an_access_identity_that_is_not_a_safe_name_is_refused() {
+    let file = FileConfig {
+        vaults_path: Some(PathBuf::from("/vaults")),
+        auth: Some(bearer()),
+        access: Some(AccessConfig(BTreeMap::from([(
+            "../escape".to_string(),
+            vec!["photos".to_string()],
+        )]))),
+        ..FileConfig::default()
+    };
+    let error = format!(
+        "{:#}",
+        Config::merge(file, &args(), &config_path()).unwrap_err()
+    );
+    assert!(error.contains("start"), "{error}");
+}
+
+#[test]
+fn an_empty_vault_grant_is_refused() {
+    let file = FileConfig {
+        vaults_path: Some(PathBuf::from("/vaults")),
+        auth: Some(bearer()),
+        access: Some(AccessConfig(BTreeMap::from([(
+            "bearer".to_string(),
+            vec![" ".to_string()],
+        )]))),
+        ..FileConfig::default()
+    };
+    let error = format!(
+        "{:#}",
+        Config::merge(file, &args(), &config_path()).unwrap_err()
+    );
+    assert!(error.contains("must name a vault"), "{error}");
+}
+
+#[test]
+fn access_keys_that_differ_only_in_case_are_refused() {
+    let named_user = |name: &str, token: &str| crate::auth::UserTokenConfig {
+        name: name.to_string(),
+        token: Some(token.into()),
+        token_file: None,
+        token_env: None,
+    };
+    // Two [access] keys differing only in case.
+    let file = FileConfig {
+        vaults_path: Some(PathBuf::from("/vaults")),
+        auth: Some(AuthConfig::Users {
+            users: vec![named_user("Alice", "a"), named_user("Bob", "b")],
+        }),
+        access: Some(AccessConfig(BTreeMap::from([
+            ("Alice".to_string(), vec!["photos".to_string()]),
+            ("alice".to_string(), vec!["photos".to_string()]),
+        ]))),
+        ..FileConfig::default()
+    };
+    let error = format!(
+        "{:#}",
+        Config::merge(file, &args(), &config_path()).unwrap_err()
+    );
+    assert!(error.contains("differ only in case"), "{error}");
+
+    // An [access] key differing from the configured identity only in case.
+    let file = FileConfig {
+        vaults_path: Some(PathBuf::from("/vaults")),
+        auth: Some(AuthConfig::Users {
+            users: vec![named_user("Alice", "a")],
+        }),
+        access: Some(AccessConfig(BTreeMap::from([(
+            "alice".to_string(),
+            vec!["photos".to_string()],
+        )]))),
+        ..FileConfig::default()
+    };
+    let error = format!(
+        "{:#}",
+        Config::merge(file, &args(), &config_path()).unwrap_err()
+    );
+    assert!(error.contains("differs only in case"), "{error}");
+    assert!(error.contains("case-sensitively"), "{error}");
+
+    // The exact configured spelling still works.
+    let file = FileConfig {
+        vaults_path: Some(PathBuf::from("/vaults")),
+        auth: Some(AuthConfig::Users {
+            users: vec![named_user("Alice", "a")],
+        }),
+        access: Some(AccessConfig(BTreeMap::from([(
+            "Alice".to_string(),
+            vec!["photos".to_string()],
+        )]))),
+        ..FileConfig::default()
+    };
+    Config::merge(file, &args(), &config_path()).unwrap();
+}
+
+#[test]
+fn configs_without_an_access_list_still_merge() {
+    let file = FileConfig {
+        vaults_path: Some(PathBuf::from("/vaults")),
+        auth: Some(bearer()),
+        ..FileConfig::default()
+    };
+    let config = Config::merge(file, &args(), &config_path()).unwrap();
+    assert!(config.access.is_none());
+}
+
+#[test]
+fn validate_refuses_named_user_tokens_over_plain_http_on_a_reachable_address() {
+    let named = AuthConfig::Users {
+        users: vec![crate::auth::UserTokenConfig {
+            name: "alice".to_string(),
+            token: Some("s3cr3t".into()),
+            token_file: None,
+            token_env: None,
+        }],
+    };
+    let error = config_with("0.0.0.0:8080", named).validate().unwrap_err();
+    assert!(error.to_string().contains("plain HTTP"), "{error}");
 }

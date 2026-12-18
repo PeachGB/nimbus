@@ -1,0 +1,53 @@
+[package]
+name = "nimbus-gui"
+description = "A desktop file manager for nimbus vaults, with panels you can rearrange, for people who'd rather not use a terminal."
+readme = "README.md"
+documentation = "https://docs.rs/nimbus-gui"
+keywords = ["nimbus", "gui", "gpui", "file-manager", "sync"]
+categories = ["gui", "filesystem"]
+version.workspace = true
+edition.workspace = true
+# gpui makes no MSRV promise and tracks the latest stable Rust (0.3.0 uses library APIs
+# stabilised in 1.100), so the GUI needs a newer compiler than the rest of the workspace, which
+# stays on the workspace's rust-version.
+rust-version = "1.100"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "nimbus_gui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nimbus-gui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+futures.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui-component.workspace = true
+gpui-base.workspace = true
+gpui-kit-assets.workspace = true
+image = { version = "=0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+nimbus-core = { version = "0.3.0", path = "../core" }
+nimbus-vault = { version = "0.3.0", path = "../vault" }
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# rfd already uses ashpd with async-io; ashpd does not allow both runtimes at once.
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "open_uri"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+async-trait.workspace = true
+gpui = { workspace = true, features = ["test-support"] }

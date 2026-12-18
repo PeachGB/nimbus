@@ -5,20 +5,18 @@ use std::time::Duration;
 /// while the test waits on it.
 #[cfg(unix)]
 async fn recv(
-    receiver: &mut mpsc::Receiver<Event>,
+    receiver: &mut mpsc::UnboundedReceiver<Event>,
     timeout: Duration,
-) -> Result<Event, mpsc::RecvTimeoutError> {
+) -> Result<Event, ()> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match receiver.try_recv() {
             Ok(event) => return Ok(event),
-            Err(mpsc::TryRecvError::Disconnected) => {
-                return Err(mpsc::RecvTimeoutError::Disconnected);
-            }
-            Err(mpsc::TryRecvError::Empty) if std::time::Instant::now() < deadline => {
+            Err(mpsc::error::TryRecvError::Disconnected) => return Err(()),
+            Err(mpsc::error::TryRecvError::Empty) if std::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            Err(mpsc::TryRecvError::Empty) => return Err(mpsc::RecvTimeoutError::Timeout),
+            Err(mpsc::error::TryRecvError::Empty) => return Err(()),
         }
     }
 }
@@ -36,7 +34,7 @@ fn raise(signal: libc::c_int) {
 #[tokio::test]
 async fn terminal_signals_are_answered_only_when_the_app_holds_the_terminal() {
     let suspended = Arc::new(AtomicBool::new(false));
-    let (sender, mut receiver) = mpsc::channel();
+    let (sender, mut receiver) = mpsc::unbounded_channel();
     watch_terminal_signals(sender, suspended.clone());
 
     // Wait until the handlers are actually installed, which a SIGCONT the watcher answers proves:

@@ -4,11 +4,8 @@ use std::{
 };
 
 use crossterm::event::{KeyCode, KeyEvent};
-use nimbus_vault::{
-    config::{OriginConfig, VaultConfig},
-    crypt::{CryptKey, write_key_file},
-    error::VaultError,
-};
+use nimbus_core::vault_creation::{build_config, default_key_path, write_new_key};
+use nimbus_vault::{config::VaultConfig, crypt::CryptKey, error::VaultError};
 use ratatui::{Terminal, backend::Backend};
 
 use crate::{
@@ -252,7 +249,7 @@ impl App {
             KeyCode::Esc => self.cancel(),
             KeyCode::Char('y' | 'Y') => {
                 self.encrypt = true;
-                self.key_path = default_key_path(&self.name);
+                self.key_path = default_key_path(&self.name).display().to_string();
                 self.input = self.key_path.clone();
                 self.step = Step::KeyPath;
             }
@@ -278,25 +275,17 @@ impl App {
     /// the key file when the vault is encrypted.
     fn build_config(&self) -> Option<VaultConfig> {
         let kind = self.origin_kind?;
-        let mut origin_config = kind.build(&self.values);
-        if self.encrypt {
-            // The file actually written, once there is one, so the config provably names it.
-            let key_file = self
-                .key_file_written
+        let key_file = self.encrypt.then(|| {
+            self.key_file_written
                 .clone()
-                .unwrap_or_else(|| self.key_file());
-            origin_config = OriginConfig::Crypt {
-                key_file: Some(key_file),
-                key_env: None,
-                inner: Box::new(origin_config),
-            };
-        }
-        let root_id = if self.root_id.is_empty() {
-            Default::default()
-        } else {
-            self.root_id.as_str().into()
-        };
-        Some(VaultConfig::new(self.name.clone(), root_id, origin_config))
+                .unwrap_or_else(|| self.key_file())
+        });
+        Some(build_config(
+            self.name.clone(),
+            &self.root_id,
+            kind.build(&self.values),
+            key_file,
+        ))
     }
 
     /// The key file's path as it will be written and recorded: made absolute the way the
@@ -311,10 +300,8 @@ impl App {
             KeyCode::Enter => {
                 let path = PathBuf::from(&self.save_path);
 
-                // `save` writes through, so an existing file here would be destroyed — and since
-                // the default path is derived from the vault name, reusing a name is exactly how
-                // you'd land on one. Back to the save-path step so the path can be edited rather
-                // than losing everything typed so far.
+                // Catch an existing config before showing the key. The exclusive save
+                // below also catches files created while the backup screen is open.
                 if path.exists() {
                     self.error = Some(format!(
                         "{} already exists — choose another path (or another vault name)",
@@ -361,16 +348,7 @@ impl App {
                 return;
             };
             let key_file = self.key_file();
-            if let Some(dir) = key_file.parent()
-                && let Err(e) = create_private_dirs(dir)
-            {
-                self.error = Some(format!(
-                    "failed to create the key directory {}: {e}",
-                    dir.display()
-                ));
-                return;
-            }
-            match write_key_file(&key_file, key) {
+            match write_new_key(&key_file, key) {
                 Ok(()) => self.key_file_written = Some(key_file),
                 Err(VaultError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     self.error = Some(format!(
@@ -400,7 +378,7 @@ impl App {
             return;
         };
         let path = PathBuf::from(&self.save_path);
-        match config.save(&path) {
+        match config.save_new(&path) {
             Ok(()) => {
                 self.key = None;
                 self.outcome = Some(path);
@@ -522,48 +500,6 @@ impl App {
             Step::SelectOrigin | Step::Encrypt | Step::Confirm => {}
         }
     }
-}
-
-/// Creates `dir` and any missing parents. On Unix each directory this call creates is `0700`,
-/// so a new keys directory is private to its owner; an existing directory's mode is never
-/// changed. Each level is created on its own, so one that appears meanwhile counts as existing.
-fn create_private_dirs(dir: &Path) -> std::io::Result<()> {
-    let mut missing: Vec<&Path> = dir
-        .ancestors()
-        .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
-        .collect();
-    missing.reverse();
-    for level in missing {
-        match create_private_dir(level) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            result => result?,
-        }
-    }
-    Ok(())
-}
-
-/// Creates the single directory `dir`: on Unix created `0700` by the `mkdir` itself, which the
-/// umask can only narrow. No follow-up `chmod`: it would go by path, and a directory swapped
-/// for a symlink in between would have the symlink's target changed instead.
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o700).create(dir)
-    }
-    #[cfg(not(unix))]
-    std::fs::create_dir(dir)
-}
-
-/// Where a new vault's key file is offered to go: `keys/<name>.key` under the config home,
-/// next to the `vaults/` directory but apart from it, so copying the vault configs around
-/// doesn't copy the keys. Still editable on the key-path step.
-fn default_key_path(name: &str) -> String {
-    nimbus_vault::config_home()
-        .join("keys")
-        .join(format!("{name}.key"))
-        .display()
-        .to_string()
 }
 
 /// Where a newly built vault config is offered to be saved: the conventional vaults directory,

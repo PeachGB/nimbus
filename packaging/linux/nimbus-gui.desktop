@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Nimbus
+GenericName=File Manager
+Comment=Browse, sync and manage nimbus vaults
+Exec=nimbus-gui %F
+Icon=nimbus-gui
+Terminal=false
+Categories=System;FileTools;FileManager;
+Keywords=vault;file;manager;sync;cloud;
+StartupNotify=true
+MimeType=inode/directory;
