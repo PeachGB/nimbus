@@ -2,9 +2,11 @@
 
 A ranger-style terminal file manager over nimbus vaults: a list of registered vaults, and inside
 each one a browsable object tree, backed by any [`nimbus-vault`](https://github.com/PeachGB/nimbus/tree/main/crates/vault) origin — a local
-directory, an HTTP API, an S3-compatible bucket, a shell command, or another vault. Every operation goes through
+directory, an HTTP API, a shell command, or another vault. Every operation goes through
 [`nimbus-core`](https://github.com/PeachGB/nimbus/tree/main/crates/core)'s `App`, so the TUI and [`nimbus-cli`](https://github.com/PeachGB/nimbus/tree/main/crates/cli) do the same things by the
 same code path.
+
+> New in 0.4.0 (unreleased): vaults on S3-compatible buckets, and encrypted vaults. Until then, build from a checkout: `cargo install --path crates/tui`
 
 ```sh
 cargo install nimbus-tui   # from crates.io — then: nimbus-tui
@@ -81,6 +83,10 @@ when nothing is marked. Marks and filters are dropped when you leave the directo
 | `y` | yank (copy) the marked objects, or the cursor |
 | `d` | cut the marked objects, or the cursor |
 | `p` | paste into the directory you're browsing |
+
+> New in 0.4.0 (unreleased): the registration check below, and safer moves between vaults. When
+> the released 0.3.0 moves by copying, it deletes the whole source afterwards, including files
+> added to it in the meantime. Until then, build from a checkout: `cargo install --path crates/tui`
 
 The clipboard remembers each yanked entry with the vault **registration** it came from and its
 path inside that vault, so navigating to a **different vault** before pasting is what makes a

@@ -1,6 +1,6 @@
 # nimbus-vault
 
-Library crate for the Nimbus CLI/TUI. Abstracts a remote or local "origin" — a filesystem, a shell command, an HTTP API, an S3-compatible bucket — behind a single tree-like `Vault` structure, similar to a filesystem, regardless of where the underlying objects actually live.
+Library crate for the Nimbus CLI/TUI. Abstracts a remote or local "origin" — a filesystem, a shell command, an HTTP API — behind a single tree-like `Vault` structure, similar to a filesystem, regardless of where the underlying objects actually live.
 
 ```bash
 cargo add nimbus-vault
@@ -10,9 +10,9 @@ It's usable on its own: nothing here depends on the frontends, and a `Vault` can
 
 [`nimbus-tui`](https://github.com/PeachGB/nimbus/tree/main/crates/tui) (`cargo install nimbus-tui`) is a file manager built on this crate (and [`nimbus-gui`](https://github.com/PeachGB/nimbus/tree/main/crates/gui) the same as a desktop app), and the fastest way to watch every origin type below behave identically from the outside. Between the two sits [`nimbus-core`](https://github.com/PeachGB/nimbus/tree/main/crates/core), the shared core of the frontends: it turns what's here into an application, with a vault registry, a current directory and sessions on top.
 
-> New in 0.4.0 (unreleased). Until then, build from a checkout: `cargo install --path crates/gui`
+> New in 0.4.0 (unreleased): `nimbus-gui`. Until then, build from a checkout: `cargo install --path crates/gui`
 
-> New in 0.4.0 (unreleased): optional SHA-256 content hashes in `Metadata` and content-hash conflict detection in `Object::compare`. Until then, depend on the checkout: `cargo add nimbus-vault --path <checkout>/crates/vault`, or `nimbus-vault = { path = "<checkout>/crates/vault" }` in Cargo.toml.
+> New in 0.4.0 (unreleased): the `s3` and `crypt` origins, `[origin_config.tls]`, optional SHA-256 content hashes in `Metadata` and content-hash conflict detection in `Object::compare`. Until then, depend on the checkout: `cargo add nimbus-vault --path <checkout>/crates/vault`, or `nimbus-vault = { path = "<checkout>/crates/vault" }` in Cargo.toml.
 
 ## What's here
 

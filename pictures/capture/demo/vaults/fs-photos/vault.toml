@@ -1,0 +1,5 @@
+name = "fs-photos"
+
+[origin_config]
+type = "fs"
+root = "/tmp/home/vaults/fs-photos/data"

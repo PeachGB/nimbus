@@ -1,7 +1,6 @@
 # AGENTS.md: how agents work on nimbus
 
 Instructions for coding agents (Codex and others) working in this repository.
-**Read `HANDOFF.md` first.** It describes the work in progress: `nimbus-gui`, its decisions, current state, acceptance criteria and next steps.
 
 ## Team roles
 
@@ -17,7 +16,7 @@ They are copied unchanged from the Claude Code setup, so their frontmatter names
 
 ### If you can't run sub-agents
 Play the roles in order and keep them separate:
-1. **PM:** restate the task, its scope and acceptance criteria from `HANDOFF.md`.
+1. **PM:** restate the task, its scope and acceptance criteria from the owner's request.
 2. **coder:** design the contracts and module layout.
 3. **coder-assistant:** implement and test each piece.
 4. **reviewer:** review your own diff against `reviewer.md` and the review bar below, as if someone else wrote it. Reproduce risky scenarios; don't just reread the code.
@@ -71,6 +70,6 @@ Play the roles in order and keep them separate:
 | `crates/tui` (`nimbus-tui`) | Ranger-style terminal file manager |
 | `crates/creator` (`nimbus-creator`) | TUI wizard that builds a `vault.toml`; its `builder.rs` has no UI code |
 | `crates/daemon` (`nimbus-daemon`) | Serves vaults over HTTP or HTTPS |
-| `crates/gui` (`nimbus-gui`) | Desktop file manager on gpui with a docking layout like VS Code. **In progress; see `HANDOFF.md`** |
+| `crates/gui` (`nimbus-gui`) | Desktop file manager on gpui with a docking layout like VS Code. **In progress** |
 
 Test vaults for manual runs are in `crates/cli/test/`, including a `crypt` sample that uses a public, test-only key.

@@ -1,12 +1,13 @@
 # Nimbus
 
-Nimbus is a generic sync abstraction: a tree of objects (a **vault**) whose actual
-storage lives behind a pluggable **origin** — a local directory, an HTTP API, an
-S3-compatible bucket, an arbitrary shell command, or another vault. Syncing "a folder
-on disk" and "objects behind a REST API" or an S3 bucket run through the exact same
-code path, because all are just implementations of one `Origin` trait.
+Nimbus is a file manager for files that live in different places. A folder on your
+disk, a server over HTTP, a shell script: each one opens as a **vault**, a tree you
+browse, copy and move between with the same keys. It runs in the terminal, with a
+command line for scripts and a small server to share vaults over the network.
 
-The quickest way to see what that means is the file manager:
+Underneath are two Rust libraries you can build on. A vault's storage sits behind a
+pluggable **origin**, so syncing with a folder on disk and syncing with a REST API run
+through the same code: both backends are implementations of one `Origin` trait.
 
 ```bash
 cargo install nimbus-tui && nimbus-tui
@@ -14,9 +15,10 @@ cargo install nimbus-tui && nimbus-tui
 
 ![nimbus-tui's vault list](https://raw.githubusercontent.com/PeachGB/nimbus/main/pictures/nimbus-tui-vaults.png)
 
-Every vault in that list is a different backend — a local directory, a
-[`nimbus-daemon`](crates/daemon/README.md) over HTTP, an S3-compatible bucket, a shell script, a
-vault wrapping another vault. Open one and the backend stops being visible:
+The vaults in that list have different backends: `LOCAL` and the `fs-` vaults are
+directories, `cmd-vault` is a shell script, and `nested` is a vault wrapping another
+vault. A [`nimbus-daemon`](crates/daemon/README.md) over HTTP would sit in the same list.
+Open one and the backend stops being visible:
 
 ![browsing cmd-vault, a vault backed by shell commands](https://raw.githubusercontent.com/PeachGB/nimbus/main/pictures/nimbus-tui-cmd-vault.png)
 
@@ -33,15 +35,27 @@ vaults configured at all. The `[copy: README.txt]` in the corner is the clipboar
 yank in one vault, walk to another, paste, and the transfer between two unrelated
 origins is the same three keys it would be inside one directory.
 
-Rather use a mouse? [`nimbus-gui`](crates/gui/README.md) browses and edits the same vaults.
-Split two folders side by side to move files between tabs, or rearrange the panels to suit your screen.
+> New in 0.4.0 (unreleased): the desktop app [`nimbus-gui`](crates/gui/README.md),
+> S3-compatible buckets, encrypted vaults, and HTTPS, access rules and scheduled jobs in the
+> daemon. Until then, build from a checkout: `cargo install --path crates/<crate>`
 
-> New in 0.4.0 (unreleased). Until then, build from a checkout: `cargo install --path crates/gui`
+The latest release on crates.io is 0.3.0. This README describes the code in this
+repository, and marks features that the release doesn't have yet.
+
+**Contents:** [Install](#install) · [The crates](#the-crates) · [TUI](#tui) ·
+[GUI](#gui) · [The model](#the-model) · [CLI](#cli) ·
+[Serving vaults over HTTP](#serving-vaults-over-http) ·
+[Configuration locations](#configuration-locations) ·
+[Writing a custom origin](#writing-a-custom-origin-origincommand) ·
+[Using a vault as an origin](#using-a-vault-as-an-origin) ·
+[Syncing between origins](#syncing-between-origins) · [Development](#development) ·
+[Design principles](#design-principles) · [License](#license)
 
 ## Install
 
-Install the terminal tools you use from [crates.io](https://crates.io/search?q=nimbus).
-Build the desktop app from a checkout with Rust 1.100 or newer.
+Install the terminal tools you use from [crates.io](https://crates.io/search?q=nimbus)
+with Rust 1.88 or newer. The released `nimbus-cli` 0.3.0 needs Rust 1.89, because one of its
+dependencies does; a build from this repository works with 1.88.
 
 ```bash
 cargo install nimbus-tui       # the file manager — start here
@@ -50,74 +64,29 @@ cargo install nimbus-daemon    # the HTTP server
 cargo install nimbus-creator   # the vault wizard on its own
 ```
 
-To install the desktop app from the workspace, run
+### The desktop app
+
+> New in 0.4.0 (unreleased). Until then, build from a checkout: `cargo install --path crates/gui`
+
+`nimbus-gui` needs Rust 1.100 or newer. From a checkout:
 
 ```sh
 cargo +1.100.1 install --path crates/gui --locked
 ```
 
-On Linux the GUI also needs `pkg-config` and the fontconfig, FreeType and XKB development
-packages; see the [GUI guide](crates/gui/README.md#building-and-testing) for the package
-names and the macOS and Windows notes.
+On Linux it also needs `pkg-config` and the fontconfig, FreeType and XKB development
+packages; the [GUI guide](crates/gui/README.md#building-and-testing) has the package names.
 
-On Linux, `packaging/linux/build.sh` builds an installable `.deb` and a portable AppImage for
-`nimbus-gui` with Rust 1.100.1. It needs the GUI build packages above plus `ar`, `tar`, `xz`,
-`readelf`, `md5sum`, `sha256sum`, `file`, `paste`, `du`, `cmp`, `desktop-file-validate`, and
-`curl` for the AppImage tooling, which is downloaded once, pinned by checksum, into
-`~/.cache/nimbus-packaging`. Artifacts are written to `dist/linux/`:
+To build an installable package instead, run the script for your system. The packages are
+unsigned; each guide covers the requirements, installing and the warnings to expect.
 
-```sh
-packaging/linux/build.sh
-sudo apt install ./dist/linux/nimbus-gui_*_amd64.deb   # or: sudo dpkg -i <file> && sudo apt -f install
-./dist/linux/nimbus-gui-*-x86_64.AppImage               # needs FUSE 2; add --appimage-extract-and-run without it
-```
+| System | Command | Result | Guide |
+|--------|---------|--------|-------|
+| Linux | `packaging/linux/build.sh` | `.deb` and AppImage in `dist/linux/` | [Linux packages](crates/gui/README.md#linux-packages) |
+| Windows | `.\packaging\windows\build.ps1` | `.msi` in `dist/windows/` | [Windows packages](crates/gui/README.md#windows-packages) |
+| macOS | `packaging/macos/build.sh` | `.dmg` in `dist/macos/` | [macOS packages](crates/gui/README.md#macos-packages) |
 
-Installing the `.deb` places `/usr/bin/nimbus-gui`, its desktop entry and icon in the system
-application menu, and the licence in `/usr/share/doc/nimbus-gui/`. The packages are unsigned;
-the AppImage uses the desktop's X11/XKB libraries and system Vulkan or GL stack. Running the
-AppImage normally needs FUSE 2 (`libfuse2` and `fusermount` on Debian/Ubuntu); without FUSE,
-add `--appimage-extract-and-run` (or set `APPIMAGE_EXTRACT_AND_RUN=1`) to run it anyway. See
-the [GUI guide](crates/gui/README.md#linux-packages) for build options and limitations.
-
-> New in 0.4.0 (unreleased). Until then, build the Windows package from a checkout: `packaging/windows/build.ps1`
-
-On Windows, `packaging\windows\build.ps1` builds an unsigned x64 `.msi` installer for
-`nimbus-gui` with Rust 1.100.1, PowerShell and the Windows SDK (`fxc.exe`). The first build
-downloads the pinned WiX Toolset 3.14.1 (MS-RL, build-time only) into
-`%NIMBUS_PACKAGING_CACHE%` or `%LOCALAPPDATA%\nimbus-packaging` and verifies its SHA-256.
-Artifacts are written to `dist/windows/`:
-
-```powershell
-.\packaging\windows\build.ps1
-msiexec /i .\dist\windows\nimbus-gui-<version>-x64.msi
-```
-
-If PowerShell's execution policy blocks local scripts, run the build script with
-`powershell -ExecutionPolicy Bypass -File .\packaging\windows\build.ps1` or
-`pwsh -ExecutionPolicy Bypass -File .\packaging\windows\build.ps1`.
-
-Installing the `.msi` places `nimbus-gui.exe` and the licence files in `%ProgramFiles%\Nimbus`,
-adds a Start Menu shortcut and an Add/Remove Programs entry, and needs administrator rights.
-The installer is unsigned, so SmartScreen may warn; see the
-[GUI guide](crates/gui/README.md#windows-packages) for options and limitations.
-
-> New in 0.4.0 (unreleased). Until then, build the macOS package from a checkout: `packaging/macos/build.sh`
-
-On macOS, `packaging/macos/build.sh` builds an unsigned `.dmg` disk image for `nimbus-gui`
-with Rust 1.100.1; no Xcode Metal toolchain is needed because the workspace enables gpui's
-`runtime_shaders` feature. Artifacts are written to `dist/macos/`:
-
-```sh
-packaging/macos/build.sh
-open ./dist/macos/nimbus-gui-<version>-aarch64.dmg   # x86_64 on Intel Macs
-```
-
-Open the disk image and drag `Nimbus` to `Applications` to install it. The disk image is
-unsigned, so a downloaded copy is blocked by Gatekeeper until you right-click the app and
-choose **Open** (or allow it under System Settings → Privacy & Security), remove the
-quarantine with `xattr -dr com.apple.quarantine /Applications/Nimbus.app`, or build it
-yourself; see the [GUI guide](crates/gui/README.md#macos-packages) for opening a folder and the
-owner's signing steps.
+### Libraries and the workspace
 
 To use the libraries from your own crate:
 
@@ -142,11 +111,11 @@ This repo is a Cargo workspace with seven crates:
 | Crate | Install | What it is |
 |-------|---------|------------|
 | [`nimbus-tui`](crates/tui/README.md) | `cargo install nimbus-tui` | A ranger-style terminal file manager over vaults, and a usable one over plain `$HOME` with no vaults at all. |
-| [`nimbus-gui`](crates/gui/README.md) | `cargo +1.100.1 install --path crates/gui --locked` | A gpui desktop file manager with vault creation, file transfers and a saved docking layout. Requires Rust 1.100. |
+| [`nimbus-gui`](crates/gui/README.md) | `cargo +1.100.1 install --path crates/gui --locked` | Unreleased. A gpui desktop file manager with vault creation, file transfers and a saved docking layout. Requires Rust 1.100. |
 | [`nimbus-cli`](crates/cli/README.md) | `cargo install nimbus-cli` | One command per invocation, or an interactive REPL. |
-| [`nimbus-daemon`](crates/daemon/README.md) | `cargo install nimbus-daemon` | Serves a directory of vaults over HTTP or HTTPS, for the `http` origin to mount, with optional scheduled `push`/`pull` jobs. |
+| [`nimbus-daemon`](crates/daemon/README.md) | `cargo install nimbus-daemon` | Serves a directory of vaults over HTTP, for the `http` origin to mount. Unreleased: HTTPS and scheduled `push`/`pull` jobs. |
 | [`nimbus-creator`](crates/creator/README.md) | `cargo install nimbus-creator` | An interactive Ratatui wizard that builds a `vault.toml`, embeddable from another frontend. |
-| [`nimbus-vault`](crates/vault/README.md) | `cargo add nimbus-vault` | The library everything else is built on: `Object`, `Vault`, `Origin` and its six implementations. |
+| [`nimbus-vault`](crates/vault/README.md) | `cargo add nimbus-vault` | The library everything else is built on: `Object`, `Vault`, `Origin` and its implementations. |
 | [`nimbus-core`](crates/core/README.md) | `cargo add nimbus-core` | The shared core of the frontends above: `App`, holding the vault registry, current vault/cwd, local staging vault, and session persistence. |
 
 The two libraries are two layers, and which one you want depends on how far up you
@@ -165,7 +134,7 @@ the core `SessionManager` (private state path, private `LOCAL` root, per-identit
 and frontends that need to browse while a transfer runs use `AppHandle` for lock-free
 reads and serialised writes.
 
-> New in 0.4.0 (unreleased). Until then, build from a checkout with `cargo build --workspace`, or depend on `nimbus-core = { path = "crates/core" }`.
+> New in 0.4.0 (unreleased): `SessionManager` and `AppHandle`. Until then, build from a checkout with `cargo build --workspace`, or depend on `nimbus-core = { path = "crates/core" }`.
 
 Which is also an invitation: if you want a nimbus frontend that doesn't exist yet —
 a web UI, an editor plugin — `nimbus-core` is there to be built on, and that
@@ -209,6 +178,8 @@ trash).
 > `cargo install --path crates/tui`).
 
 ## GUI
+
+> New in 0.4.0 (unreleased). Until then, build from a checkout: `cargo install --path crates/gui`
 
 Open a vault from the Vaults panel and double-click folders to browse. Each browser tab
 has its own folder and selection. Use **New** and **Actions** to create, upload, download
@@ -293,7 +264,9 @@ import and the Linux, Windows and macOS packaging details.
   `find(path)` resolves a `/`-separated path to an `ObjectId` by walking the tree
   one `list` call per component.
 
-Six built-in origins ship in `nimbus-vault`:
+> New in 0.4.0 (unreleased): the `s3` and `crypt` origins. Until then, build from a checkout: `cargo install --path crates/cli` (or `crates/tui`)
+
+Six built-in origins ship in `nimbus-vault`; the 0.3.0 release has the other four:
 
 - `OriginFileSystem` (`fs`) — a directory on disk, via `tokio::fs`.
 - `OriginHTTP` (`http`) — any REST-ish API, with a `{id}`-templated URL per operation.
@@ -329,13 +302,21 @@ name = "cmd-vault"
 
 [origin_config]
 type = "command"
-list_cmd   = "ls"
-fetch_cmd  = "cat {id}"
-get_cmd    = "stat {id}"
-put_cmd    = "touch {id}"
-send_cmd   = "touch {id}"
-delete_cmd = "rm {id}"
+list_cmd   = "{root}/cmd-vault.sh list {id}"   # must print JSON
+get_cmd    = "{root}/cmd-vault.sh get {id}"    # must print JSON
+fetch_cmd  = "cat {root}/data/{id}"
+put_cmd    = "touch {root}/data/{destination}/{name}"
+send_cmd   = "{root}/send.sh {root}/data/{id}"
+delete_cmd = "rm -rf {root}/data/{id}"
+
+[origin_config.extras]
+root = "/path/to/nimbus/crates/cli/test/command"
 ```
+
+`list_cmd` and `get_cmd` have to print JSON, so plain `ls` and `stat` won't do. The two
+scripts above are in [`crates/cli/test/command/`](crates/cli/test/command), and
+`cmd-vault.sh` needs `jq`;
+[Writing a custom origin](#writing-a-custom-origin-origincommand) explains the contract.
 
 ```toml
 # vault.toml — backed by an HTTP API (e.g. a nimbus-daemon)
@@ -357,13 +338,16 @@ type = "bearer"
 token_env = "NIMBUS_TOKEN"
 ```
 
+> New in 0.4.0 (unreleased): `[origin_config.tls]`, and a daemon that refuses bearer auth over
+> plain HTTP on a network address. The released daemon starts and the token travels in clear text. Until then, clone the repo and build from the checkout: `cargo install --path crates/cli` (or `crates/tui`)
+
 An HTTPS server (such as a daemon with `[tls]`) takes an `https://` `base_url`, plus an
 `[origin_config.tls]` table with `ca_file` or `pin_sha256` when no public CA vouches for its
 certificate; see [TLS in `crates/vault/README.md`](crates/vault/README.md#tls-origin_configtls).
 A daemon with bearer auth on a network address refuses plain HTTP, so pair
 `[origin_config.auth]` with an `https://` `base_url`.
 
-> New in 0.4.0 (unreleased). Until then, clone the repo and build from the checkout: `cargo install --path crates/cli` (or `crates/tui`)
+> New in 0.4.0 (unreleased): the `s3` origin. Until then, clone the repo and build from the checkout: `cargo install --path crates/cli` (or `crates/tui`)
 
 ```toml
 # vault.toml — backed by an S3-compatible bucket (AWS S3, R2, B2, MinIO)
@@ -391,8 +375,6 @@ content hashes in object metadata, so sync keeps them. S3 writes perform the lis
 browsing and sync already need, so the credentials also need `ListBucket`/list permission.
 See [S3-compatible storage](crates/vault/README.md#s3-compatible-storage-type--s3).
 
-> New in 0.4.0 (unreleased). Until then, clone the repo and build from the checkout: `cargo install --path crates/cli` (or `crates/tui`)
-
 ```toml
 # vault.toml — backed by another vault
 name = "outer-vault"
@@ -401,6 +383,8 @@ name = "outer-vault"
 type = "vault"
 path = "inner.toml"
 ```
+
+> New in 0.4.0 (unreleased): the `crypt` origin. Until then, clone the repo and build from the checkout: `cargo install --path crates/cli` (or `crates/tui`)
 
 ```toml
 # vault.toml — another origin's objects, encrypted at rest
@@ -420,7 +404,7 @@ ciphertext; names, sizes and modification times stay visible. Content hashes are
 through a crypt origin (the inner hash is of ciphertext), so sync falls back to metadata and
 modification times there. See [Encrypted vaults](crates/vault/README.md#encrypted-vaults-type--crypt).
 
-> New in 0.4.0 (unreleased). Until then, clone the repo and build from the checkout: `cargo install --path crates/cli` (or `crates/tui`)
+> New in 0.4.0 (unreleased): config-relative paths and `{config_dir}`. Until then, clone the repo and build from the checkout: `cargo install --path crates/cli` (or `crates/tui`)
 
 **Relative paths resolve against the directory of the config file that contains them**,
 not the current directory, so a config means the same thing wherever nimbus starts
@@ -453,6 +437,8 @@ let children = vault.list(root).await?;
 ```
 
 ## CLI
+
+> New in 0.4.0 (unreleased): `keygen`, `decrypt` and content-hash comparison in `push`/`pull`. Until then, build from a checkout: `cargo install --path crates/cli`
 
 `nimbus-cli` manages a set of named vaults plus a special local vault (your own
 filesystem, named `LOCAL`), and moves objects between them. Give it a command and it
@@ -500,6 +486,11 @@ when their timestamps differ, copy files whose content differs (even if size and
 match), and report (rather than overwrite) files that are newer at the destination unless
 forced. Every overwrite of a file is atomic.
 
+> New in 0.4.0 (unreleased): everything in the next paragraph except refusing to copy or move
+> something into itself within one vault. In particular, when the released 0.3.0 moves by copying,
+> it deletes the whole source afterwards, including files added to it in the meantime. Until
+> then, build from a checkout: `cargo install --path crates/cli` (or `crates/tui`)
+
 `cp` and `mv` also refuse a destination that is the source itself or lies inside it,
 including when separate filesystem vaults or symlinked paths point at the same tree, or
 when S3-compatible vaults name overlapping key prefixes in one bucket.
@@ -534,12 +525,13 @@ vault-builder wizard from [`nimbus-creator`](crates/creator/README.md).
 
 ## Serving vaults over HTTP
 
-`nimbus-daemon` serves a directory of vault configs over HTTP or HTTPS, which is what the
+`nimbus-daemon` serves a directory of vault configs over HTTP, which is what the
 `http` origin was waiting for: one machine holds the data, the rest mount it as a
 vault and use the same `ls`/`get`/`put`/`push`/`pull` they'd use on a local folder.
-`[[jobs]]` entries in its config can also run `push` or `pull` on a cron schedule.
 
-> New in 0.4.0 (unreleased). Until then, clone the repo and build from the checkout: `cargo install --path crates/daemon`
+> New in 0.4.0 (unreleased): HTTPS, `[[jobs]]` that run `push` or `pull` on a cron schedule,
+> the `x-nimbus-content-hash` header, and refusing bearer auth over plain HTTP on a network
+> address. Until then, clone the repo and build from the checkout: `cargo install --path crates/daemon`
 
 ```bash
 cargo install nimbus-daemon   # then:
@@ -556,6 +548,15 @@ bind = "127.0.0.1:8080"              # default: loopback, never 0.0.0.0
 read_only = false                    # refuse writes from the HTTP API
 
 [auth]                               # default: no authentication
+type = "bearer"
+token = "change-me"                  # keep this file private
+```
+
+> New in 0.4.0 (unreleased): the settings in the next block. The released daemon refuses
+> to start with this block. Until then, clone the repo and build from the checkout: `cargo install --path crates/daemon`
+
+```toml
+[auth]                               # replaces the [auth] above
 type = "bearer"                      # or type = "users" with [[auth.users]] (name + one token source)
 name = "alice"                       # optional; default "bearer"
 token_file = "/etc/nimbus/token"     # private on Unix; or token_env = "NIMBUS_TOKEN", or inline token

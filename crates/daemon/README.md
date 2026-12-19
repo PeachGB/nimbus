@@ -4,7 +4,7 @@ Serves a directory of vault configs over HTTP or HTTPS, so another nimbus can mo
 
 It is a *server*, and an optional scheduler: with no `[[jobs]]` in its config it doesn't sync anything on its own, while `[[jobs]]` entries make it run `push` or `pull` on a cron schedule (see [Scheduled jobs](#scheduled-jobs)).
 
-> New in 0.4.0 (unreleased). Until then, clone the repo and build from the checkout: `cargo install --path crates/daemon`
+> New in 0.4.0 (unreleased): HTTPS, scheduled jobs, named users, per-vault access, and refusing bearer auth over plain HTTP on a network address. Until then, clone the repo and build from the checkout: `cargo install --path crates/daemon`
 
 A daemon on its own has no client. [`nimbus-tui`](https://github.com/PeachGB/nimbus/tree/main/crates/tui) (`cargo install nimbus-tui`) is the quickest one to point at it: an `http` vault config aimed at `http://host:8080/v/<name>` and the served vault browses like a local directory.
 
@@ -36,7 +36,16 @@ bind = "127.0.0.1:8080"              # default: loopback
 read_only = false                    # refuse writes from the HTTP API
 
 [auth]                               # default: no authentication
-type = "bearer"                      # or type = "users" with [[auth.users]] entries
+type = "bearer"
+token = "change-me"                  # keep this file private
+```
+
+> New in 0.4.0 (unreleased): the settings in the next block. The released daemon refuses
+> to start with this block. Until then, clone the repo and build from the checkout: `cargo install --path crates/daemon`
+
+```toml
+[auth]                               # replaces the [auth] above
+type = "bearer"                      # or type = "users" with [[auth.users]] (name + one token source)
 name = "alice"                       # optional; default "bearer"
 token_file = "/etc/nimbus/token"     # private on Unix; or token_env = "NIMBUS_TOKEN", or inline token
 

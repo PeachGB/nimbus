@@ -1,12 +1,14 @@
 # nimbus-cli
 
-An interactive shell for managing **vaults** — commands to navigate, transfer, and sync objects across any configured origin (local filesystem, HTTP API, S3-compatible bucket, another vault, or a custom shell command).
+An interactive shell for managing **vaults** — commands to navigate, transfer, and sync objects across any configured origin (local filesystem, HTTP API, another vault, or a custom shell command).
+
+> New in 0.4.0 (unreleased): S3-compatible buckets, encrypted vaults, `keygen` and `decrypt`. Until then, build from a checkout: `cargo install --path crates/cli`
 
 A vault is a logical tree of objects (folders and files, conceptually) backed by a pluggable **origin** — the actual backend the data lives in. This CLI is a thin frontend over [`nimbus-core`](https://github.com/PeachGB/nimbus/tree/main/crates/core) (which owns the `App`/session state) and [`nimbus-vault`](https://github.com/PeachGB/nimbus/tree/main/crates/vault) (which implements the vault/origin model and does the actual work).
 
 [`nimbus-tui`](https://github.com/PeachGB/nimbus/tree/main/crates/tui) (`cargo install nimbus-tui`) and [`nimbus-gui`](https://github.com/PeachGB/nimbus/tree/main/crates/gui) are the other frontends over the same `App`: a ranger-style terminal file manager and a desktop one, which show a whole vault at once where this shows one command's worth. They're the easier ones to start from; this one is where scripting and one-shot commands live.
 
-> New in 0.4.0 (unreleased). Until then, build from a checkout: `cargo install --path crates/gui`
+> New in 0.4.0 (unreleased): `nimbus-gui`. Until then, build from a checkout: `cargo install --path crates/gui`
 
 ## How it works
 
@@ -29,6 +31,8 @@ There's always a special **local vault** (named `LOCAL`) representing your own f
 cargo install nimbus-cli          # from crates.io
 cargo install --path crates/cli   # or from a checkout of the workspace
 ```
+
+The released 0.3.0 needs Rust 1.89 or newer, because one of its dependencies does. A build from a checkout works with Rust 1.88.
 
 ## Configuration
 
@@ -146,6 +150,9 @@ nimbus> mv docs archive:/2026                # directories move recursively
 The destination may be an existing directory (the object keeps its name) or a path that doesn't exist yet (it lands under that new name). An existing *file* as the destination, or one with the same name inside the destination directory, is refused unless `--force` is given.
 
 `cp` and `mv` refuse to place an object onto itself or inside its own directory tree.
+
+> New in 0.4.0 (unreleased): the check across vaults described next. The released 0.3.0 only checks within one vault, so don't move between two vaults whose folders overlap. When it moves by copying, it also deletes the whole source afterwards, including files added to it in the meantime. Until then, build from a checkout: `cargo install --path crates/cli`
+
 For filesystem-backed vaults this also detects overlapping roots in different vault
 configs and aliases through symlinked directories; for S3-compatible vaults it detects
 overlapping key prefixes in the same bucket, including one prefix inside another. Moving

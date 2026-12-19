@@ -1,0 +1,5 @@
+name = "nested"
+
+[origin_config]
+type = "vault"
+path = "/tmp/home/vaults/fs-docs/vault.toml"
