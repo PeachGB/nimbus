@@ -24,7 +24,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 PACKAGING_DIR="$SCRIPT_DIR"
 
-# Pinned to the workspace's GUI toolchain (see HANDOFF.md / AGENTS.md).
+# Pinned to the workspace's GUI toolchain (see AGENTS.md).
 RUST_TOOLCHAIN="1.100.1"
 
 # Official AppImage tooling, pinned by release and SHA-256. appimagetool 1.9.1 otherwise

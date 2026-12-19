@@ -28,7 +28,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 PACKAGING_DIR="$SCRIPT_DIR"
 
-# Pinned to the workspace's GUI toolchain (see HANDOFF.md / AGENTS.md).
+# Pinned to the workspace's GUI toolchain (see AGENTS.md).
 RUST_TOOLCHAIN="1.100.1"
 
 # Values mirrored in Info.plist.in; kept here so the built bundle can be checked against them.
