@@ -35,9 +35,9 @@ vaults configured at all. The `[copy: README.txt]` in the corner is the clipboar
 yank in one vault, walk to another, paste, and the transfer between two unrelated
 origins is the same three keys it would be inside one directory.
 
-> New in 0.4.0 (unreleased): the desktop app [`nimbus-gui`](crates/gui/README.md),
-> S3-compatible buckets, encrypted vaults, and HTTPS, access rules and scheduled jobs in the
-> daemon. Until then, build from a checkout: `cargo install --path crates/<crate>`
+> New in 0.4.0 (unreleased): the desktop app [`nimbus-gui`](crates/gui/README.md)
+> ([pictures](#gui)), S3-compatible buckets, encrypted vaults, and HTTPS, access rules and
+> scheduled jobs in the daemon. Until then, build from a checkout: `cargo install --path crates/<crate>`
 
 The latest release on crates.io is 0.3.0. This README describes the code in this
 repository, and marks features that the release doesn't have yet.
@@ -181,6 +181,11 @@ trash).
 
 > New in 0.4.0 (unreleased). Until then, build from a checkout: `cargo install --path crates/gui`
 
+![nimbus-gui with the LOCAL and fs-photos vaults open side by side, and a picture previewed in Details](https://raw.githubusercontent.com/PeachGB/nimbus/main/pictures/nimbus-gui-split.png)
+
+Two vaults side by side: `LOCAL` as a list, and a folder of `fs-photos` as a grid. The
+Details panel on the right previews the selected `lake.png`.
+
 Open a vault from the Vaults panel and double-click folders to browse. Each browser tab
 has its own folder and selection. Use **New** and **Actions** to create, upload, download
 or organize files. The clipboard and drag-and-drop work across tabs and vaults, and
@@ -190,7 +195,18 @@ a file and choose **Open With…** to use a different app for that open.
 The Details panel previews small text files and images. Transfers & activity shows
 progress and errors, and the Sync panel pushes and pulls each registered vault against
 the local working vault, asking before overwriting files that are newer at the
-destination. Use **New Vault** for a managed vault or a folder you already have. **Advanced…**
+destination.
+
+![The Sync panel after a push, asking whether to overwrite files that are newer in fs-docs](https://raw.githubusercontent.com/PeachGB/nimbus/main/pictures/nimbus-gui-sync.png)
+
+Here, pushing `LOCAL` into `fs-docs` copied what was missing and left `reading-list.txt`
+alone, because the copy in the vault is newer. A sync replaces newer files only if you choose
+**Overwrite**.
+
+Known issue: with several vaults registered, only the first one's **Push** and **Pull**
+buttons respond. Sync the others from the CLI or the TUI.
+
+Use **New Vault** for a managed vault or a folder you already have. **Advanced…**
 configures other origins and encryption, and **Add Existing…** registers a `vault.toml`;
 choosing the same config again after editing it reloads that vault under the same name and
 clears old cut or copied items and selections from it. **Tools → New Key…** writes a new

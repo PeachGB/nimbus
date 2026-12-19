@@ -1,0 +1,116 @@
+{
+  "version": 1,
+  "theme": "dark",
+  "focused_browser": 0,
+  "dock": {
+    "version": 1,
+    "center": {
+      "panel_name": "StackPanel",
+      "children": [
+        {
+          "panel_name": "TabPanel",
+          "children": [
+            {
+              "panel_name": "BrowserTab",
+              "children": [],
+              "info": {
+                "panel": {
+                  "vault": "LOCAL",
+                  "path": "/",
+                  "list": false,
+                  "show_hidden": false
+                }
+              }
+            }
+          ],
+          "info": {
+            "tabs": {
+              "active_index": 0
+            }
+          }
+        }
+      ],
+      "info": {
+        "stack": {
+          "sizes": [
+            640
+          ],
+          "axis": 0
+        }
+      }
+    },
+    "left_dock": {
+      "panel": {
+        "panel_name": "TabPanel",
+        "children": [
+          {
+            "panel_name": "VaultsPanel",
+            "children": [],
+            "info": {
+              "panel": null
+            }
+          }
+        ],
+        "info": {
+          "tabs": {
+            "active_index": 0
+          }
+        }
+      },
+      "placement": "left",
+      "size": 160,
+      "open": true
+    },
+    "right_dock": {
+      "panel": {
+        "panel_name": "TabPanel",
+        "children": [
+          {
+            "panel_name": "DetailsPanel",
+            "children": [],
+            "info": {
+              "panel": null
+            }
+          }
+        ],
+        "info": {
+          "tabs": {
+            "active_index": 0
+          }
+        }
+      },
+      "placement": "right",
+      "size": 200,
+      "open": true
+    },
+    "bottom_dock": {
+      "panel": {
+        "panel_name": "TabPanel",
+        "children": [
+          {
+            "panel_name": "TransfersPanel",
+            "children": [],
+            "info": {
+              "panel": null
+            }
+          },
+          {
+            "panel_name": "SyncPanel",
+            "children": [],
+            "info": {
+              "panel": null
+            }
+          }
+        ],
+        "info": {
+          "tabs": {
+            "active_index": 1
+          }
+        }
+      },
+      "placement": "bottom",
+      "size": 300,
+      "open": true
+    }
+  }
+}

@@ -5,6 +5,8 @@ folder beside it. Each tab has its own location, view and selection.
 
 > New in 0.4.0 (unreleased). Until then, build from a checkout: `cargo install --path crates/gui`
 
+![The LOCAL and fs-photos vaults open side by side, with a picture previewed in Details](https://raw.githubusercontent.com/PeachGB/nimbus/main/pictures/nimbus-gui-split.png)
+
 ## Building and testing
 
 The GUI needs Rust 1.100 or newer. Build and install it from the workspace or run
@@ -409,6 +411,11 @@ overwrites newer files on its own. The destination is the peer vault on a push
 and the local working vault on a pull. A sync that leaves conflicts is also
 recorded in Transfers & activity. A file/directory mismatch or a link leaving
 the vault is always left alone.
+
+![The Sync panel after a push, asking whether to overwrite files that are newer in fs-docs](https://raw.githubusercontent.com/PeachGB/nimbus/main/pictures/nimbus-gui-sync.png)
+
+Here a push copied what `fs-docs` was missing and left `reading-list.txt` alone, because it
+is newer there.
 
 ## Arranging the window
 

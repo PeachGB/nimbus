@@ -57,7 +57,7 @@ tar -c --format=ustar -- "$@" >&3
 
 
 def die(message):
-    sys.exit(f"capture_terminal: {message}")
+    sys.exit(f"{Path(sys.argv[0]).stem}: {message}")
 
 
 def real_folder(name):
