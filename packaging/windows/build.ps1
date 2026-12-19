@@ -47,7 +47,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# Pinned to the workspace's GUI toolchain (see HANDOFF.md / AGENTS.md).
+# Pinned to the workspace's GUI toolchain (see AGENTS.md).
 $RustToolchain = '1.100.1'
 
 # WiX Toolset v3.14.1 binaries from the official release (MS-RL, build-time only). The
