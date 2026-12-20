@@ -288,7 +288,9 @@ impl SidePanel {
         let sync = &model.sync;
         let background = cx.theme().background;
         let muted = cx.theme().muted_foreground;
-        let rows = peers.iter().map(|name| {
+        // Each row's buttons need their own element id: gpui shares pending mouse-down state
+        // between elements with the same id, so one row would swallow another row's click.
+        let rows = peers.iter().enumerate().map(|(i, name)| {
             let busy = sync.is_busy(name);
             let outcome = sync.outcome(name);
             let push = self.model.clone();
@@ -309,7 +311,8 @@ impl SidePanel {
                         .flex()
                         .gap_1()
                         .child(
-                            Button::new("sync-push")
+                            Button::new(("sync-push", i))
+                                .debug_selector(|| format!("nimbus-sync-push-{name}"))
                                 .small()
                                 .label("Push")
                                 .disabled(busy)
@@ -320,7 +323,8 @@ impl SidePanel {
                                 }),
                         )
                         .child(
-                            Button::new("sync-pull")
+                            Button::new(("sync-pull", i))
+                                .debug_selector(|| format!("nimbus-sync-pull-{name}"))
                                 .small()
                                 .label("Pull")
                                 .disabled(busy)

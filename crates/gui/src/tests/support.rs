@@ -173,19 +173,20 @@ pub fn vault_session(dir: &std::path::Path, names: &[&str]) -> crate::session::S
 /// An app with a local working vault and one peer named `backup`, as the GUI's own wizard
 /// would create them: `LOCAL` is the local side of a sync.
 pub fn sync_session(dir: &std::path::Path) -> crate::session::Session {
+    sync_session_with_peers(dir, &["backup"])
+}
+
+/// Like [`sync_session`], with `LOCAL` and each named peer created the same way.
+pub fn sync_session_with_peers(dir: &std::path::Path, peers: &[&str]) -> crate::session::Session {
     use nimbus_vault::config::{OriginConfig, VaultConfig};
     let mut app = nimbus_core::app::App::with_session_file(dir.join("session.toml"));
-    for name in ["LOCAL", "backup"] {
+    for name in std::iter::once("LOCAL").chain(peers.iter().copied()) {
         let root = dir.join(name);
         std::fs::create_dir(&root).unwrap();
         let path = dir.join(format!("{name}.toml"));
-        VaultConfig::new(
-            (*name).into(),
-            Default::default(),
-            OriginConfig::Fs { root },
-        )
-        .save_new(&path)
-        .unwrap();
+        VaultConfig::new(name.into(), Default::default(), OriginConfig::Fs { root })
+            .save_new(&path)
+            .unwrap();
         app.new_vault(path).unwrap();
     }
     crate::session::Session::new(app)

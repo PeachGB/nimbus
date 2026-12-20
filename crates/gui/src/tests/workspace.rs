@@ -677,6 +677,27 @@ fn finish_backup_sync(
     });
 }
 
+/// Shows the workspace's Sync panel the way the View menu does, then draws it so its debug
+/// selectors have bounds to click.
+fn show_sync_panel(workspace: &Entity<Workspace>, win: &mut gpui::VisualTestContext) {
+    win.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.reveal(Kind::Sync, window, cx);
+        });
+    });
+    win.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+/// Clicks the element with `selector`, leaking the formatted string because `debug_bounds`
+/// wants a `'static` key.
+fn click_selector(win: &mut gpui::VisualTestContext, selector: String) {
+    let position = win
+        .debug_bounds(selector.leak())
+        .expect("the element should be drawn")
+        .center();
+    win.simulate_click(position, Default::default());
+}
+
 /// A workspace whose one browser tab really loaded `LOCAL:/docs` with `notes.txt` selected,
 /// then had `docs` removed behind the GUI's back. The sync model knows `backup` and `LOCAL`
 /// are registered, ready for `finish_sync`.
@@ -860,6 +881,61 @@ fn a_post_sync_reload_keeps_targeting_a_pending_navigation_to_another_folder(
         assert!(view.location.same_place(&target));
         assert!(view.listing_error.is_none());
     });
+}
+
+#[gpui::test]
+fn push_from_a_non_first_sync_row_copies_local_files_to_that_peer(cx: &mut TestAppContext) {
+    use crate::sync::Direction;
+
+    let dir = tempfile::tempdir().unwrap();
+    let session = crate::support::sync_session_with_peers(dir.path(), &["backup", "photos"]);
+    std::fs::write(dir.path().join("LOCAL/push.txt"), b"from-local").unwrap();
+    let (workspace, model, _panel, win) =
+        workspace_with_browser(cx, session, &["LOCAL", "backup", "photos"]);
+    show_sync_panel(&workspace, win);
+    // With one shared element id per button, gpui would share the rows' pending mouse-down
+    // state: the first row would clear it on mouse-up before the clicked row saw it.
+    click_selector(win, "nimbus-sync-push-photos".into());
+    wait_for(win, |cx| model.read(cx).sync.outcome("photos").is_some());
+    win.read(|cx| {
+        assert_eq!(
+            model.read(cx).sync.outcome("photos").unwrap().direction,
+            Direction::Push
+        );
+    });
+    assert_eq!(
+        std::fs::read(dir.path().join("photos/push.txt")).unwrap(),
+        b"from-local"
+    );
+    assert!(!dir.path().join("backup/push.txt").exists());
+}
+
+#[gpui::test]
+fn pull_from_a_non_first_sync_row_copies_that_peers_files_to_local(cx: &mut TestAppContext) {
+    use crate::sync::Direction;
+
+    let dir = tempfile::tempdir().unwrap();
+    let session = crate::support::sync_session_with_peers(dir.path(), &["backup", "photos"]);
+    std::fs::write(dir.path().join("photos/pull.txt"), b"from-photos").unwrap();
+    std::fs::write(dir.path().join("backup/other.txt"), b"from-backup").unwrap();
+    let (workspace, model, _panel, win) =
+        workspace_with_browser(cx, session, &["LOCAL", "backup", "photos"]);
+    show_sync_panel(&workspace, win);
+    // Same shared-id bug as Push: the first row would swallow the mouse-up before this row's
+    // Pull button could fire.
+    click_selector(win, "nimbus-sync-pull-photos".into());
+    wait_for(win, |cx| model.read(cx).sync.outcome("photos").is_some());
+    win.read(|cx| {
+        assert_eq!(
+            model.read(cx).sync.outcome("photos").unwrap().direction,
+            Direction::Pull
+        );
+    });
+    assert_eq!(
+        std::fs::read(dir.path().join("LOCAL/pull.txt")).unwrap(),
+        b"from-photos"
+    );
+    assert!(!dir.path().join("LOCAL/other.txt").exists());
 }
 
 #[gpui::test]

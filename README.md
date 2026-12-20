@@ -208,9 +208,6 @@ progress and errors, and the Sync panel pushes and pulls each registered vault a
 the local working vault, asking before overwriting files that are newer at the
 destination.
 
-Known issue: with several vaults registered, only the first one's **Push** and **Pull**
-buttons respond. Sync the others from the CLI or the TUI.
-
 Use **New Vault** for a managed vault or a folder you already have. **Advanced…**
 configures other origins and encryption, and **Add Existing…** registers a `vault.toml`;
 choosing the same config again after editing it reloads that vault under the same name and

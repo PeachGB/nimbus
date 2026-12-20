@@ -46,8 +46,8 @@ cd "$HOME"
 if [ "$scene" = sync ]; then
   # A push leaves hash files in LOCAL's folders, which makes them modified today. The layout
   # shows LOCAL as a grid, which has no dates, so the picture stays the same every day.
-  # One vault to sync with, so its row is the first. In 0.4.0-dev only the first row's
-  # buttons react to clicks.
+  # One vault to sync with, so its row is the first and the click at 200,394 below always
+  # lands on fs-docs' Push.
   for vault in cmd-vault fs-photos nested; do nimbus-cli forget "$vault"; done
 fi
 # The same file the app saves its window layout in: which panels are open, and where.
