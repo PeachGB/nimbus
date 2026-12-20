@@ -485,6 +485,10 @@ async fn names_with_url_special_characters_round_trip_through_the_daemon() {
     let origin = origin_for(&base, "v");
 
     for name in ["a#b", "a?b", "50%", "sp ace", "ñandú"] {
+        // Windows doesn't allow `?` in a file name, so the fs origin refuses to store it there.
+        if cfg!(windows) && name == "a?b" {
+            continue;
+        }
         let stored = origin
             .put(&mut leaf(name), &ObjectId::from(""))
             .await
@@ -806,12 +810,17 @@ async fn a_client_cannot_reach_the_marker_of_a_crypt_vault_the_daemon_serves() {
         let deleted = http.delete(url("delete")).send().await.unwrap();
         assert_eq!(deleted.status(), 409, "delete of {spelling}");
         let sent = http.put(url("send")).body("x").send().await.unwrap();
-        // The daemon looks the object up before sending to it. On a case-sensitive filesystem
-        // a case or trailing-dot spelling doesn't exist, so that is a 404 (the marker isn't
-        // reachable either way); where it does exist (macOS, Windows), the guard says 409.
+        // The daemon looks the object up before sending to it. Where a case or trailing-dot
+        // spelling names no file, that is a 404 (the marker isn't reachable either way); where
+        // it does name the marker (a case spelling on macOS and Windows), the guard says 409.
         let only_another_spelling =
             spelling.chars().any(|c| c.is_ascii_uppercase()) || spelling.ends_with('.');
         if only_another_spelling && sent.status() == 404 {
+            continue;
+        }
+        // On Windows a name can't end in a dot, so the fs origin refuses that id during the
+        // lookup, before the guard: a 400 for an invalid id, without the guard's message.
+        if cfg!(windows) && spelling.ends_with('.') && sent.status() == 400 {
             continue;
         }
         assert_eq!(sent.status(), 409, "send to {spelling}");
