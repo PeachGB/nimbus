@@ -100,7 +100,7 @@ jobs:
       # nimbus-gui is built and tested in the gui matrix below with the pinned Rust 1.100.1
       # toolchain; this job keeps the other crates tested on macOS and Windows.
       - name: cargo test --locked
-        run: cargo test --locked --all-features --all-targets --workspace --exclude nimbus-gui
+        run: cargo test --no-fail-fast --locked --all-features --all-targets --workspace --exclude nimbus-gui
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
