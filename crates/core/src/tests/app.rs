@@ -1216,7 +1216,10 @@ async fn move_keeps_a_source_file_edited_once_its_fetch_started() {
         .unwrap_err();
 
     let message = error.to_string();
-    assert!(message.contains("docs/note.txt"), "{message}");
+    assert!(
+        message.contains(&Path::new("docs").join("note.txt").display().to_string()),
+        "{message}"
+    );
     assert!(message.contains("changed"), "{message}");
     assert_eq!(
         std::fs::read(&note).unwrap(),
@@ -1257,7 +1260,10 @@ async fn a_listed_file_that_became_a_folder_fails_the_copy_cleanly() {
         .unwrap_err();
 
     let message = error.to_string();
-    assert!(message.contains("docs/note.txt"), "{message}");
+    assert!(
+        message.contains(&Path::new("docs").join("note.txt").display().to_string()),
+        "{message}"
+    );
     assert!(message.contains("now a directory"), "{message}");
     assert!(
         !dest_root.path().join("docs").exists(),
